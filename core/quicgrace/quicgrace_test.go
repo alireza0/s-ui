@@ -1,6 +1,7 @@
 package quicgrace
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -22,6 +23,7 @@ import (
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	qtls "github.com/sagernet/sing-quic"
+	"github.com/sagernet/sing-quic/hysteria2"
 	"github.com/sagernet/sing/common/json/badoption"
 	M "github.com/sagernet/sing/common/metadata"
 )
@@ -150,5 +152,88 @@ func TestSessionCloserClosesOneClient(t *testing.T) {
 	}
 	if err := closedWithin(client, time.Second); !isRemoteClose(err) {
 		t.Fatalf("client got %v, want a remote application close at once", err)
+	}
+}
+
+// sing-quic applies obfuscation and realm's packet filter as transport options
+// that it does not pass to a ServerConfig that listens itself, so Wrap has to
+// apply them. Without that, an obfs inbound answered only plain QUIC (#1372).
+func TestListenAppliesCodecAndInterceptor(t *testing.T) {
+	password := []byte("quicgrace-obfs")
+	marker := []byte("not-quic")
+	intercepted := make(chan struct{}, 1)
+	var started int
+	options := Options{
+		DisableVersionNegotiationPackets: true,
+		PacketCodec:                      hysteria2.NewSalamanderCodec(password),
+		Intercept: func(net.PacketConn) (func(b []byte, addr net.Addr) bool, error) {
+			started++
+			return func(b []byte, addr net.Addr) bool {
+				if !bytes.Equal(b, marker) {
+					return false
+				}
+				select {
+				case intercepted <- struct{}{}:
+				default:
+				}
+				return true
+			}, nil
+		},
+	}
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := qtls.ListenWithOptions(pc, Wrap(serverTLS(t), options), &quic.Config{}, qtls.ListenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	if started != 1 {
+		t.Fatalf("Intercept ran %d times, want once", started)
+	}
+	go func() {
+		for {
+			if _, err := listener.Accept(context.Background()); err != nil {
+				return
+			}
+		}
+	}()
+
+	dial := func(codec quic.PacketCodec) error {
+		clientConn, err := net.ListenPacket("udp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		transport := &quic.Transport{Conn: clientConn, PacketCodec: codec}
+		defer transport.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		conn, err := transport.Dial(ctx, pc.LocalAddr(),
+			&tls.Config{InsecureSkipVerify: true, NextProtos: []string{"quicgrace"}}, &quic.Config{})
+		if err == nil {
+			_ = conn.CloseWithError(0, "")
+		}
+		return err
+	}
+	if err := dial(hysteria2.NewSalamanderCodec(password)); err != nil {
+		t.Fatalf("client with the obfs password: %v", err)
+	}
+	if err := dial(nil); err == nil {
+		t.Fatal("plain QUIC client connected: the codec was not applied")
+	}
+
+	raw, err := net.Dial("udp", pc.LocalAddr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if _, err := raw.Write(marker); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-intercepted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the interceptor never saw the non-QUIC packet")
 	}
 }
