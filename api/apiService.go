@@ -423,8 +423,13 @@ func (a *ApiService) ImportDb(c *gin.Context) {
 		return
 	}
 	defer file.Close()
-	err = database.ImportDB(file)
-	jsonMsg(c, "", err)
+	// clearedTls names the cert/key settings the import emptied because this
+	// server cannot load them; the panel comes back on HTTP for those.
+	cleared, err := database.ImportDB(file)
+	if cleared == nil {
+		cleared = []string{}
+	}
+	jsonObj(c, gin.H{"clearedTls": cleared}, err)
 }
 
 func (a *ApiService) Logout(c *gin.Context) {
