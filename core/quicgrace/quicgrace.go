@@ -39,19 +39,14 @@ import (
 
 // Options mirror the sing-quic ListenOptions a service would have passed; the
 // ServerConfig hook does not carry them, so the inbound states them here.
-// Anything left out is silently lost: sing-quic applies obfuscation as a
-// transport codec, so a missing PacketCodec makes the inbound speak plain
-// QUIC to clients that obfuscate (#1372).
+// Obfuscation (hysteria2 salamander/gecko, hysteria xplus) and realm's packet
+// filter are not here: sing-quic's services apply both as PacketConn wrappers
+// before the hook is called, so the conn Listen receives is already wrapped
+// and nothing is lost. Before sing-box 1.14.7 they were transport options the
+// hook had to mirror, or an obfs inbound spoke plain QUIC (#1372).
 type Options struct {
 	DisableVersionNegotiationPackets bool
 	StatelessReset                   bool
-	// PacketCodec obfuscates every datagram (hysteria2 salamander/gecko,
-	// hysteria xplus).
-	PacketCodec quic.PacketCodec
-	// Intercept, when set, runs on the listening socket before QUIC does and
-	// returns the filter for packets that are not QUIC's (hysteria2 realm
-	// hole punching and STUN).
-	Intercept func(conn net.PacketConn) (func(b []byte, addr net.Addr) bool, error)
 	// Sessions, when set, records every accepted connection so one can be
 	// closed by its client address.
 	Sessions *Sessions
@@ -130,7 +125,6 @@ func (c *serverConfig) transport(conn net.PacketConn) (*quic.Transport, *tls.Con
 	transport := &quic.Transport{
 		Conn:                             conn,
 		DisableVersionNegotiationPackets: c.options.DisableVersionNegotiationPackets,
-		PacketCodec:                      c.options.PacketCodec,
 	}
 	transport.SetSingleUse(true)
 	if c.options.StatelessReset {
@@ -139,13 +133,6 @@ func (c *serverConfig) transport(conn net.PacketConn) (*quic.Transport, *tls.Con
 			return nil, nil, err
 		}
 		transport.StatelessResetKey = &key
-	}
-	if c.options.Intercept != nil {
-		interceptor, err := c.options.Intercept(conn)
-		if err != nil {
-			return nil, nil, err
-		}
-		transport.PacketInterceptor = interceptor
 	}
 	return transport, std, nil
 }

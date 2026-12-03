@@ -1,7 +1,6 @@
 package quicgrace
 
 import (
-	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -23,6 +22,7 @@ import (
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	qtls "github.com/sagernet/sing-quic"
+	"github.com/sagernet/sing-quic/hysteria"
 	"github.com/sagernet/sing-quic/hysteria2"
 	"github.com/sagernet/sing/common/json/badoption"
 	M "github.com/sagernet/sing/common/metadata"
@@ -155,85 +155,109 @@ func TestSessionCloserClosesOneClient(t *testing.T) {
 	}
 }
 
-// sing-quic applies obfuscation and realm's packet filter as transport options
-// that it does not pass to a ServerConfig that listens itself, so Wrap has to
-// apply them. Without that, an obfs inbound answered only plain QUIC (#1372).
-func TestListenAppliesCodecAndInterceptor(t *testing.T) {
+// Obfuscation must survive Wrap. Before sing-box 1.14.7 sing-quic applied it as
+// a transport option that a ServerConfig listening itself never saw, so an obfs
+// inbound spoke plain QUIC (#1372); now the services wrap the PacketConn before
+// the hook. Each case starts the real service through Wrap, as the inbounds do,
+// and checks that only a client using the same obfuscation gets a handshake.
+func TestServicesKeepObfuscationThroughWrap(t *testing.T) {
 	password := []byte("quicgrace-obfs")
-	marker := []byte("not-quic")
-	intercepted := make(chan struct{}, 1)
-	var started int
-	options := Options{
-		DisableVersionNegotiationPackets: true,
-		PacketCodec:                      hysteria2.NewSalamanderCodec(password),
-		Intercept: func(net.PacketConn) (func(b []byte, addr net.Addr) bool, error) {
-			started++
-			return func(b []byte, addr net.Addr) bool {
-				if !bytes.Equal(b, marker) {
-					return false
+	cases := []struct {
+		name  string
+		start func(t *testing.T, pc net.PacketConn) (func() error, error)
+		obfs  func(net.PacketConn) net.PacketConn
+	}{
+		{
+			name: "hysteria2 salamander",
+			start: func(t *testing.T, pc net.PacketConn) (func() error, error) {
+				service, err := hysteria2.NewService[string](hysteria2.ServiceOptions{
+					Context:            context.Background(),
+					Logger:             log.NewNOPFactory().Logger(),
+					SalamanderPassword: string(password),
+					TLSConfig:          Wrap(serverTLS(t), Options{DisableVersionNegotiationPackets: true}),
+				})
+				if err != nil {
+					return nil, err
 				}
-				select {
-				case intercepted <- struct{}{}:
-				default:
+				return service.Close, service.Start(pc)
+			},
+			obfs: func(conn net.PacketConn) net.PacketConn { return hysteria2.NewSalamanderConn(conn, password) },
+		},
+		{
+			name: "hysteria2 gecko",
+			start: func(t *testing.T, pc net.PacketConn) (func() error, error) {
+				service, err := hysteria2.NewService[string](hysteria2.ServiceOptions{
+					Context:            context.Background(),
+					Logger:             log.NewNOPFactory().Logger(),
+					GeckoPassword:      string(password),
+					GeckoMinPacketSize: 512,
+					GeckoMaxPacketSize: 1200,
+					TLSConfig:          Wrap(serverTLS(t), Options{DisableVersionNegotiationPackets: true}),
+				})
+				if err != nil {
+					return nil, err
 				}
-				return true
-			}, nil
+				return service.Close, service.Start(pc)
+			},
+			obfs: func(conn net.PacketConn) net.PacketConn { return hysteria2.NewGeckoConn(conn, password, 512, 1200) },
+		},
+		{
+			name: "hysteria xplus",
+			start: func(t *testing.T, pc net.PacketConn) (func() error, error) {
+				service, err := hysteria.NewService[string](hysteria.ServiceOptions{
+					Context:       context.Background(),
+					Logger:        log.NewNOPFactory().Logger(),
+					SendBPS:       1 << 20,
+					ReceiveBPS:    1 << 20,
+					XPlusPassword: string(password),
+					TLSConfig:     Wrap(serverTLS(t), Options{}),
+				})
+				if err != nil {
+					return nil, err
+				}
+				return service.Close, service.Start(pc)
+			},
+			obfs: func(conn net.PacketConn) net.PacketConn { return hysteria.NewXPlusPacketConn(conn, password) },
 		},
 	}
-	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	listener, err := qtls.ListenWithOptions(pc, Wrap(serverTLS(t), options), &quic.Config{}, qtls.ListenOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = listener.Close() })
-	if started != 1 {
-		t.Fatalf("Intercept ran %d times, want once", started)
-	}
-	go func() {
-		for {
-			if _, err := listener.Accept(context.Background()); err != nil {
-				return
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
 			}
-		}
-	}()
+			closeService, err := tc.start(t, pc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = closeService() })
 
-	dial := func(codec quic.PacketCodec) error {
-		clientConn, err := net.ListenPacket("udp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		transport := &quic.Transport{Conn: clientConn, PacketCodec: codec}
-		defer transport.Close()
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		conn, err := transport.Dial(ctx, pc.LocalAddr(),
-			&tls.Config{InsecureSkipVerify: true, NextProtos: []string{"quicgrace"}}, &quic.Config{})
-		if err == nil {
-			_ = conn.CloseWithError(0, "")
-		}
-		return err
-	}
-	if err := dial(hysteria2.NewSalamanderCodec(password)); err != nil {
-		t.Fatalf("client with the obfs password: %v", err)
-	}
-	if err := dial(nil); err == nil {
-		t.Fatal("plain QUIC client connected: the codec was not applied")
-	}
-
-	raw, err := net.Dial("udp", pc.LocalAddr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer raw.Close()
-	if _, err := raw.Write(marker); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case <-intercepted:
-	case <-time.After(2 * time.Second):
-		t.Fatal("the interceptor never saw the non-QUIC packet")
+			dial := func(obfs func(net.PacketConn) net.PacketConn) error {
+				clientConn, err := net.ListenPacket("udp", "127.0.0.1:0")
+				if err != nil {
+					t.Fatal(err)
+				}
+				var conn net.PacketConn = clientConn
+				if obfs != nil {
+					conn = obfs(clientConn)
+				}
+				transport := &quic.Transport{Conn: conn}
+				defer transport.Close()
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				client, err := transport.Dial(ctx, pc.LocalAddr(),
+					&tls.Config{InsecureSkipVerify: true, NextProtos: []string{"h3", "hysteria", "quicgrace"}}, &quic.Config{})
+				if err == nil {
+					_ = client.CloseWithError(0, "")
+				}
+				return err
+			}
+			if err := dial(tc.obfs); err != nil {
+				t.Fatalf("client with the obfs password: %v", err)
+			}
+			if err := dial(nil); err == nil {
+				t.Fatal("plain QUIC client got a handshake: the obfuscation was not applied")
+			}
+		})
 	}
 }

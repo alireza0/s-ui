@@ -52,7 +52,6 @@ type Inbound struct {
 	listener  *listener.Listener
 	tlsConfig tls.ServerConfig
 	service   *hysteria2.Service[string]
-	realm     *realm.Server
 	sessions  *usersession.Registry
 	quic      *quicgrace.Sessions
 }
@@ -192,38 +191,22 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 				Lifetime: time.Duration(options.Realm.PortMapping.Lifetime),
 			}
 		}
-		// The inbound runs the realm server itself, not the service: the
-		// service would hand its packet interceptor to qtls.ListenWithOptions,
-		// which drops it once quicgrace takes over listening.
-		inbound.realm, err = realm.NewServer(*realmOptions)
-		if err != nil {
-			return nil, E.Cause(err, "create realm server")
-		}
 	}
 	graceOptions := quicgrace.Options{Sessions: inbound.quic}
-	switch {
-	case geckoPassword != "":
+	if geckoPassword != "" {
 		if geckoMinPacketSize == 0 {
 			geckoMinPacketSize = hysteria2GeckoDefaultMinPacketSize
 		}
 		if geckoMaxPacketSize == 0 {
 			geckoMaxPacketSize = hysteria2GeckoDefaultMaxPacketSize
 		}
-		graceOptions.PacketCodec = hysteria2.NewGeckoCodec([]byte(geckoPassword), geckoMinPacketSize, geckoMaxPacketSize)
-	case salamanderPassword != "":
-		graceOptions.PacketCodec = hysteria2.NewSalamanderCodec([]byte(salamanderPassword))
 	}
-	graceOptions.DisableVersionNegotiationPackets = graceOptions.PacketCodec != nil
-	graceOptions.StatelessReset = graceOptions.PacketCodec == nil
-	if inbound.realm != nil {
-		graceOptions.Intercept = func(conn net.PacketConn) (func(b []byte, addr net.Addr) bool, error) {
-			punchConn, err := inbound.realm.Start(ctx, conn)
-			if err != nil {
-				return nil, E.Cause(err, "start realm server")
-			}
-			return punchConn.InterceptPacket, nil
-		}
-	}
+	// The service wraps the obfs codec (and the realm punch conn, when realm
+	// is configured) itself; these two mirror the ListenOptions it passes
+	// when it does (hysteria2.Service.Start).
+	obfsEnabled := geckoPassword != "" || salamanderPassword != ""
+	graceOptions.DisableVersionNegotiationPackets = obfsEnabled
+	graceOptions.StatelessReset = !obfsEnabled
 	hysteriaService, err := hysteria2.NewService[string](hysteria2.ServiceOptions{
 		Context:            ctx,
 		Logger:             logger,
@@ -234,6 +217,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		GeckoPassword:      geckoPassword,
 		GeckoMinPacketSize: geckoMinPacketSize,
 		GeckoMaxPacketSize: geckoMaxPacketSize,
+		RealmOptions:       realmOptions,
 		// quicgrace: closing the inbound sends its clients a CONNECTION_CLOSE
 		// instead of leaving them to a 30-second idle timeout, and gives the
 		// session registry a handle to close one client's session. Its
@@ -340,11 +324,6 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		return err
 	}
 	scope.Add(h.listener.Close)
-	if h.realm != nil {
-		// Added before the service starts it: Close on a server that never
-		// started is a no-op, and a failed listen still deregisters it.
-		scope.Add(h.realm.Close)
-	}
 	err = h.service.Start(packetConn)
 	if err != nil {
 		return err
@@ -354,7 +333,7 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 }
 
 func (h *Inbound) InterfaceUpdated(ctx context.Context) {
-	if h.realm != nil {
-		h.realm.Reset()
+	if h.service != nil {
+		h.service.Reset()
 	}
 }
