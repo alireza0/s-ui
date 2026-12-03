@@ -68,13 +68,18 @@ confirm() {
     fi
 }
 
-confirm_restart() {
-    confirm "Restart the ${1} service" "y"
-    if [[ $? == 0 ]]; then
-        restart
-    else
-        show_menu
-    fi
+# wait_status polls the service for up to ten seconds until check_status
+# returns the wanted code (0 running, 1 stopped). A single look after two
+# seconds reported a failure for a service that was only slow to come up.
+wait_status() {
+    for _ in 1 2 3 4 5; do
+        sleep 2
+        check_status "$1"
+        if [[ $? == "$2" ]]; then
+            return 0
+        fi
+    done
+    return 1
 }
 
 before_show_menu() {
@@ -265,12 +270,10 @@ start() {
         LOGI -e "${1} is running, No need to start again, If you need to restart, please select restart"
     else
         svc_start $1
-        sleep 2
-        check_status $1
-        if [[ $? == 0 ]]; then
+        if wait_status $1 0; then
             LOGI "${1} Started Successfully"
         else
-            LOGE "Failed to start ${1}, Probably because it takes longer than two seconds to start, Please check the log information later"
+            LOGE "Failed to start ${1} within 10 seconds, Please check the log information later"
         fi
     fi
 
@@ -286,12 +289,10 @@ stop() {
         LOGI "${1} stopped, No need to stop again!"
     else
         svc_stop $1
-        sleep 2
-        check_status
-        if [[ $? == 1 ]]; then
+        if wait_status $1 1; then
             LOGI "${1} stopped successfully"
         else
-            LOGE "Failed to stop ${1}, Probably because the stop time exceeds two seconds, Please check the log information later"
+            LOGE "Failed to stop ${1} within 10 seconds, Please check the log information later"
         fi
     fi
 
@@ -302,12 +303,10 @@ stop() {
 
 restart() {
     svc_restart $1
-    sleep 2
-    check_status $1
-    if [[ $? == 0 ]]; then
+    if wait_status $1 0; then
         LOGI "${1} Restarted successfully"
     else
-        LOGE "Failed to restart ${1}, Probably because it takes longer than two seconds to start, Please check the log information later"
+        LOGE "Failed to restart ${1} within 10 seconds, Please check the log information later"
     fi
     if [[ $# == 1 ]]; then
         before_show_menu
