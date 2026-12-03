@@ -171,3 +171,49 @@ func TestImportClearsCertificatesThisServerCannotLoad(t *testing.T) {
 		})
 	}
 }
+
+// #1374 reported the custom subscription headers and the routing rules missing
+// after a restore. Both live in the settings table (subCustomHeaders, and the
+// route section of config), so a backup taken the way the panel takes one and
+// restored through the import must bring them back byte for byte.
+func TestRestoreKeepsHeadersAndRules(t *testing.T) {
+	logger.InitLogger(logging.ERROR)
+	t.Setenv("SUI_DB_FOLDER", t.TempDir())
+	if err := InitDB(config.GetDBPath()); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{
+		"version":          config.GetVersion(),
+		"subCustomHeaders": "# comment\nProfile-Title: my panel\nX-Extra: 1",
+		"config": `{"log":{"level":"info"},"route":{"rules":[{"action":"sniff"},` +
+			`{"rule_set":["geosite-ads"],"action":"reject"}],"rule_set":[{"tag":"geosite-ads","type":"remote",` +
+			`"format":"binary","url":"https://example.com/ads.srs"}],"final":"direct"}}`,
+	}
+	for key, value := range want {
+		if err := db.Create(&model.Setting{Key: key, Value: value}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Create(&model.Inbound{Type: "vless", Tag: "in"}).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	// The panel's backup button excludes these two by default.
+	backup, err := GetDb("stats,changes")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("DELETE FROM settings WHERE key <> 'version'").Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := importDB(uploadFile{bytes.NewReader(backup)}); err != nil {
+		t.Fatalf("import: %v", err)
+	}
+
+	got := settingValues(t, "subCustomHeaders", "config")
+	for _, key := range []string{"subCustomHeaders", "config"} {
+		if got[key] != want[key] {
+			t.Errorf("%s after restore = %q, want %q", key, got[key], want[key])
+		}
+	}
+}
