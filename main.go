@@ -32,7 +32,13 @@ func runApp() {
 
 		switch sig {
 		case syscall.SIGHUP:
-			app.RestartApp()
+			if err := app.RestartApp(); err != nil {
+				// Exit like a failed first start does, so the service manager
+				// reports the failure and its log carries the reason, instead
+				// of a process that runs without its web server.
+				app.Stop()
+				log.Fatal("restart failed: ", err)
+			}
 		default:
 			app.Stop()
 			return

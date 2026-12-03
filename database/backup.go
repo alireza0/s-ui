@@ -2,6 +2,7 @@ package database
 
 import (
 	"bytes"
+	"crypto/tls"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/alireza0/s-ui/cmd/migration"
 	"github.com/alireza0/s-ui/config"
+	"github.com/alireza0/s-ui/database/model"
 	"github.com/alireza0/s-ui/logger"
 	"github.com/alireza0/s-ui/util/common"
 
@@ -85,25 +87,42 @@ func GetDb(exclude string) ([]byte, error) {
 	return os.ReadFile(dbPath)
 }
 
-func ImportDB(file multipart.File) error {
+// ImportDB replaces the live database with the upload and restarts the app.
+// It returns the TLS settings it had to clear because this server cannot load
+// the certificate they point at (see clearUnusableTLS).
+func ImportDB(file multipart.File) ([]string, error) {
+	cleared, err := importDB(file)
+	if err != nil {
+		return nil, err
+	}
+
+	// Restart app
+	if err = SendSighup(); err != nil {
+		return cleared, common.NewErrorf("Error restarting app: %v", err)
+	}
+
+	return cleared, nil
+}
+
+func importDB(file multipart.File) ([]string, error) {
 	// Check if the file is a SQLite database
 	isValidDb, err := IsSQLiteDB(file)
 	if err != nil {
-		return common.NewErrorf("Error checking db file format: %v", err)
+		return nil, common.NewErrorf("Error checking db file format: %v", err)
 	}
 	if !isValidDb {
-		return common.NewError("Invalid db file format")
+		return nil, common.NewError("Invalid db file format")
 	}
 
 	// Reset the file reader to the beginning
 	if _, err = file.Seek(0, 0); err != nil {
-		return common.NewErrorf("Error resetting file reader: %v", err)
+		return nil, common.NewErrorf("Error resetting file reader: %v", err)
 	}
 
 	dbPath := config.GetDBPath()
 	tempPath := fmt.Sprintf("%s.temp", dbPath)
 	if err = os.RemoveAll(tempPath); err != nil {
-		return common.NewErrorf("Error removing existing temporary db file: %v", err)
+		return nil, common.NewErrorf("Error removing existing temporary db file: %v", err)
 	}
 
 	// Everything up to the rename works on the upload alone, and the live pool
@@ -111,13 +130,13 @@ func ImportDB(file multipart.File) error {
 	// query with "sql: database is closed" until someone restarts the service.
 	tempFile, err := os.Create(tempPath)
 	if err != nil {
-		return common.NewErrorf("Error creating temporary db file: %v", err)
+		return nil, common.NewErrorf("Error creating temporary db file: %v", err)
 	}
 	_, err = io.Copy(tempFile, file)
 	tempFile.Close()
 	if err != nil {
 		os.Remove(tempPath)
-		return common.NewErrorf("Error saving db: %v", err)
+		return nil, common.NewErrorf("Error saving db: %v", err)
 	}
 	defer os.Remove(tempPath)
 
@@ -125,7 +144,12 @@ func ImportDB(file multipart.File) error {
 	// browser profile. Importing one of those replaces the live database and
 	// then crashes the migration, into a systemd restart loop.
 	if err = validateImport(tempPath); err != nil {
-		return err
+		return nil, err
+	}
+
+	cleared, err := clearUnusableTLS(tempPath)
+	if err != nil {
+		return nil, err
 	}
 
 	// Renaming out from under a -wal/-shm pair leaves those sidecars beside the
@@ -140,34 +164,28 @@ func ImportDB(file multipart.File) error {
 	fallbackPath := fmt.Sprintf("%s.backup-%s", dbPath, time.Now().Format("20060102-150405"))
 	if err = os.Rename(dbPath, fallbackPath); err != nil {
 		reopen(dbPath)
-		return common.NewErrorf("Error backing up current db file: %v", err)
+		return nil, common.NewErrorf("Error backing up current db file: %v", err)
 	}
 
 	if err = os.Rename(tempPath, dbPath); err != nil {
 		if errRename := os.Rename(fallbackPath, dbPath); errRename != nil {
-			return common.NewErrorf("Error moving db file and restoring fallback: %v", errRename)
+			return nil, common.NewErrorf("Error moving db file and restoring fallback: %v", errRename)
 		}
 		reopen(dbPath)
-		return common.NewErrorf("Error moving db file: %v", err)
+		return nil, common.NewErrorf("Error moving db file: %v", err)
 	}
 
 	if err = migration.MigrateDb(); err != nil {
 		restoreFallback(dbPath, fallbackPath)
-		return common.NewErrorf("Error migrating db: %v", err)
+		return nil, common.NewErrorf("Error migrating db: %v", err)
 	}
 	if err = InitDB(dbPath); err != nil {
 		restoreFallback(dbPath, fallbackPath)
-		return common.NewErrorf("Error initialising imported db: %v", err)
+		return nil, common.NewErrorf("Error initialising imported db: %v", err)
 	}
 
 	logger.Info("database imported; previous database kept at ", fallbackPath)
-
-	// Restart app
-	if err = SendSighup(); err != nil {
-		return common.NewErrorf("Error restarting app: %v", err)
-	}
-
-	return nil
+	return cleared, nil
 }
 
 // validateImport rejects a SQLite file that is not an s-ui database, before it
@@ -190,7 +208,73 @@ func validateImport(path string) error {
 			return common.NewErrorf("Not an s-ui database: table %q is missing", required)
 		}
 	}
+
+	// The file parses and carries the expected tables, but its pages may still
+	// be corrupt: quick_check is the cheap integrity scan (a full
+	// integrity_check re-validates every index entry, which an upload is not
+	// worth while the panel waits on the answer).
+	var integrityResult string
+	if err := candidate.Raw("PRAGMA quick_check").Scan(&integrityResult).Error; err != nil {
+		return common.NewErrorf("Error checking db integrity: %v", err)
+	}
+	if integrityResult != "ok" {
+		return common.NewErrorf("Database integrity check failed: %s", integrityResult)
+	}
 	return nil
+}
+
+// tlsPairs are the certificate/key settings the web and sub servers load when
+// they start.
+var tlsPairs = [][2]string{
+	{"webCertFile", "webKeyFile"},
+	{"subCertFile", "subKeyFile"},
+}
+
+// clearUnusableTLS empties every certificate/key pair in the database at path
+// that this server cannot load, and returns the keys it emptied. A backup
+// carries the paths of the server it was taken on; restored elsewhere, they
+// stopped the panel at the restart that follows the import, with nothing left
+// to reach it through and fix them (#1374). A half-set pair is cleared too: the
+// servers refuse to start on one of those just the same.
+func clearUnusableTLS(path string) ([]string, error) {
+	candidate, err := gorm.Open(sqlite.Open(path), &gorm.Config{Logger: gormlogger.Discard})
+	if err != nil {
+		return nil, common.NewErrorf("Error checking db: %v", err)
+	}
+	defer func() {
+		if sqlDB, e := candidate.DB(); e == nil {
+			_ = sqlDB.Close()
+		}
+	}()
+
+	var cleared []string
+	for _, pair := range tlsPairs {
+		var values [2]string
+		for i, key := range pair {
+			var row model.Setting
+			if err := candidate.Where("key = ?", key).Limit(1).Find(&row).Error; err != nil {
+				return nil, common.NewErrorf("Error reading %s: %v", key, err)
+			}
+			values[i] = row.Value
+		}
+		if values[0] == "" && values[1] == "" {
+			continue
+		}
+		if values[0] != "" && values[1] != "" {
+			_, loadErr := tls.LoadX509KeyPair(values[0], values[1])
+			if loadErr == nil {
+				continue
+			}
+			logger.Warning("import: clearing ", pair[0], " and ", pair[1], ": ", loadErr)
+		} else {
+			logger.Warning("import: clearing ", pair[0], " and ", pair[1], ": only one of the pair is set")
+		}
+		if err := candidate.Model(&model.Setting{}).Where("key IN ?", pair[:]).Update("value", "").Error; err != nil {
+			return nil, common.NewErrorf("Error clearing %s and %s: %v", pair[0], pair[1], err)
+		}
+		cleared = append(cleared, pair[0], pair[1])
+	}
+	return cleared, nil
 }
 
 // removeSidecars drops the -wal and -shm files belonging to path; they describe

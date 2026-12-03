@@ -129,9 +129,13 @@ func (a *APP) initLog() {
 	}
 }
 
-func (a *APP) RestartApp() {
+// RestartApp stops everything and starts it again. Its error used to be
+// dropped: a start that failed (a certificate the panel cannot load, say) left
+// the process running with no web server, so the service looked up while the
+// panel could not be reached, and nothing said why.
+func (a *APP) RestartApp() error {
 	a.Stop()
-	a.Start()
+	return a.Start()
 }
 
 func (a *APP) GetCore() *core.Core {

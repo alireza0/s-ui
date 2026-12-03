@@ -39,6 +39,11 @@ import (
 
 // Options mirror the sing-quic ListenOptions a service would have passed; the
 // ServerConfig hook does not carry them, so the inbound states them here.
+// Obfuscation (hysteria2 salamander/gecko, hysteria xplus) and realm's packet
+// filter are not here: sing-quic's services apply both as PacketConn wrappers
+// before the hook is called, so the conn Listen receives is already wrapped
+// and nothing is lost. Before sing-box 1.14.7 they were transport options the
+// hook had to mirror, or an obfs inbound spoke plain QUIC (#1372).
 type Options struct {
 	DisableVersionNegotiationPackets bool
 	StatelessReset                   bool
@@ -117,7 +122,10 @@ func (c *serverConfig) transport(conn net.PacketConn) (*quic.Transport, *tls.Con
 	if err != nil {
 		return nil, nil, err
 	}
-	transport := &quic.Transport{Conn: conn, DisableVersionNegotiationPackets: c.options.DisableVersionNegotiationPackets}
+	transport := &quic.Transport{
+		Conn:                             conn,
+		DisableVersionNegotiationPackets: c.options.DisableVersionNegotiationPackets,
+	}
 	transport.SetSingleUse(true)
 	if c.options.StatelessReset {
 		var key quic.StatelessResetKey
