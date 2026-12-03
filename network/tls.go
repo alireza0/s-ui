@@ -71,15 +71,18 @@ func NewTLSConfig(certFile, keyFile, domain string) (*tls.Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	serverName := domain
-	if net.ParseIP(domain) != nil {
-		// Clients send no SNI for an IP address (RFC 6066), so every
-		// handshake was refused; the Host check still pins the address.
-		serverName = ""
-	}
+	// A domain saved as "[2001:db8::1]" is still an address.
+	ip := net.ParseIP(strings.TrimSuffix(strings.TrimPrefix(domain, "["), "]"))
 	return &tls.Config{
 		GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
-			if domain != "" && !strings.EqualFold(hello.ServerName, serverName) {
+			ok := domain == "" || strings.EqualFold(hello.ServerName, domain)
+			if ip != nil {
+				// Clients send no SNI for an IP address (RFC 6066), but some
+				// send the literal anyway, in any spelling of it; the Host
+				// check still pins the address.
+				ok = hello.ServerName == "" || ip.Equal(net.ParseIP(hello.ServerName))
+			}
+			if !ok {
 				return nil, fmt.Errorf("tls: unrecognized server name %q", hello.ServerName)
 			}
 			return reloader.getCertificate(), nil

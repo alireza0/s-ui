@@ -32,6 +32,16 @@ func TestTLSConfigServerName(t *testing.T) {
 		{"192.0.2.1", "", true},
 		{"2001:db8::1", "", true},
 		{"192.0.2.1", "other.example", false},
+		// Some clients put the address itself in the SNI, in any spelling.
+		{"192.0.2.1", "192.0.2.1", true},
+		{"2001:db8::1", "2001:db8::1", true},
+		{"2001:db8::1", "2001:DB8:0::1", true},
+		{"192.0.2.1", "192.0.2.2", false},
+		{"2001:db8::1", "2001:db8::2", false},
+		// A domain saved with brackets is the same address.
+		{"[2001:db8::1]", "", true},
+		{"[2001:db8::1]", "2001:db8::1", true},
+		{"[2001:db8::1]", "other.example", false},
 	} {
 		c, err := NewTLSConfig(certFile, keyFile, tc.domain)
 		if err != nil {
