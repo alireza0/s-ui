@@ -27,9 +27,11 @@ func (s *UserService) GetFirstUser() (*model.User, error) {
 	return user, nil
 }
 
-// checkPasswordStrength warns (without blocking) when a freshly set password
-// is obviously weak.
-func checkPasswordStrength(password string) string {
+// PasswordStrengthWarning describes why a freshly set password is obviously
+// weak, or returns "" for one that is not. It only advises: callers warn and
+// carry on. It returns the text instead of logging it because the CLI, which
+// sets passwords too, never initialises the logger.
+func PasswordStrengthWarning(password string) string {
 	if len(password) < 8 {
 		return "password is shorter than 8 characters, consider using a stronger password"
 	}
@@ -55,9 +57,6 @@ func (s *UserService) UpdateFirstUser(username string, password string) error {
 		return common.NewError("username can not be empty")
 	} else if password == "" {
 		return common.NewError("password can not be empty")
-	}
-	if warning := checkPasswordStrength(password); warning != "" {
-		logger.Warning("Weak password for user '", username, "': ", warning)
 	}
 	hashedPass, err := util.HashPassword(password)
 	if err != nil {
@@ -182,7 +181,7 @@ func (s *UserService) ChangePass(loginUser string, oldPass string, newUser strin
 	if err != nil {
 		return err
 	}
-	if warning := checkPasswordStrength(newPass); warning != "" {
+	if warning := PasswordStrengthWarning(newPass); warning != "" {
 		logger.Warning("Weak password for user '", loginUser, "': ", warning)
 	}
 	user.Username = newUser

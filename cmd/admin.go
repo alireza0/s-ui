@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -9,6 +10,8 @@ import (
 	"github.com/alireza0/s-ui/config"
 	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/service"
+
+	"golang.org/x/term"
 )
 
 // confirm asks before an irreversible change. It returns false when there is no
@@ -25,54 +28,30 @@ func confirm(prompt string) bool {
 	return answer == "y" || answer == "yes"
 }
 
-// resetAdmin resets the first admin account to a new password (interactive)
-// or to admin/admin (-yes).
+// resetAdmin resets the first admin account to the username "admin".
 //
-// Interactively it asks for the new password twice and never echoes it back.
-// With -yes it skips the prompt and resets to admin/admin, the historical
-// scripted behaviour: a mistyped unattended command would otherwise leave a
-// live panel with the best-known default credentials in the world, reachable
-// from the internet.
+// Interactively it confirms, then asks for the new password twice without
+// echoing it. -yes skips all of that and resets to admin/admin, the historical
+// scripted behaviour, so a script that needs the default still gets it.
 func resetAdmin(assumeYes bool) {
-	var newPassword = "admin"
+	newPassword := "admin"
 
 	if !assumeYes {
-		fmt.Println("This resets the first admin account to the username \"admin\".")
-		fmt.Println("Anyone who can reach the panel will be able to log in with the new password.")
+		if !term.IsTerminal(int(os.Stdin.Fd())) {
+			fmt.Println(errNoTerminal)
+			return
+		}
+		fmt.Println("This resets the first admin account to the username \"admin\" with a new password.")
 		if !confirm("Type y to continue: ") {
 			fmt.Println("cancelled")
 			return
 		}
-
-		// Read new password twice for confirmation. No echo on the terminal.
-		fmt.Print("Enter new password: ")
-		pass1, err := bufio.NewReader(os.Stdin).ReadString('\n')
+		password, err := readNewPassword()
 		if err != nil {
-			fmt.Println("error reading password:", err)
+			fmt.Println(err)
 			return
 		}
-		pass1 = strings.TrimSpace(pass1)
-		if pass1 == "" {
-			fmt.Println("Password cannot be empty")
-			return
-		}
-
-		fmt.Print("Confirm new password: ")
-		pass2, err := bufio.NewReader(os.Stdin).ReadString('\n')
-		if err != nil {
-			fmt.Println("error reading password:", err)
-			return
-		}
-		pass2 = strings.TrimSpace(pass2)
-		if pass2 == "" {
-			fmt.Println("Passwords do not match")
-			return
-		}
-		if pass1 != pass2 {
-			fmt.Println("Passwords do not match")
-			return
-		}
-		newPassword = pass1
+		newPassword = password
 	}
 
 	err := database.InitDB(config.GetDBPath())
@@ -91,13 +70,49 @@ func resetAdmin(assumeYes bool) {
 	if assumeYes {
 		fmt.Println("reset admin credentials success")
 		fmt.Println("Change them now: s-ui admin -username <user> -password <pass>")
-	} else {
-		fmt.Println("============================================")
-		fmt.Println(" Admin credentials have been reset!")
-		fmt.Println(" Username: admin")
-		fmt.Println(" Password: (updated, not echoed)")
-		fmt.Println(" A weak password will trigger a warning.")
-		fmt.Println("============================================")
+		return
+	}
+	fmt.Println("reset admin credentials success: username \"admin\" with the new password")
+	warnWeakPassword(newPassword)
+}
+
+var errNoTerminal = errors.New("no terminal to read the new password from: run this in a terminal, or use -username and -password")
+
+// readNewPassword asks for a password twice on the terminal without echoing
+// it. With no terminal it refuses rather than read a visible line: a password
+// typed where it shows up on screen or in a log is not worth having.
+func readNewPassword() (string, error) {
+	fd := int(os.Stdin.Fd())
+	if !term.IsTerminal(fd) {
+		return "", errNoTerminal
+	}
+	fmt.Print("Enter new password: ")
+	first, err := term.ReadPassword(fd)
+	fmt.Println()
+	if err != nil {
+		return "", fmt.Errorf("error reading password: %w", err)
+	}
+	if len(first) == 0 {
+		return "", errors.New("password cannot be empty")
+	}
+	fmt.Print("Confirm new password: ")
+	second, err := term.ReadPassword(fd)
+	fmt.Println()
+	if err != nil {
+		return "", fmt.Errorf("error reading password: %w", err)
+	}
+	// Taken as typed: leading and trailing spaces are part of a password.
+	if string(first) != string(second) {
+		return "", errors.New("passwords do not match")
+	}
+	return string(first), nil
+}
+
+// warnWeakPassword prints, rather than logs, the strength warning: the CLI
+// never initialises the logger.
+func warnWeakPassword(password string) {
+	if warning := service.PasswordStrengthWarning(password); warning != "" {
+		fmt.Println("warning:", warning)
 	}
 }
 
@@ -115,6 +130,9 @@ func updateAdmin(username string, password string) {
 			fmt.Println("reset admin credentials failed:", err)
 		} else {
 			fmt.Println("reset admin credentials success")
+			if password != "" {
+				warnWeakPassword(password)
+			}
 		}
 	}
 }
