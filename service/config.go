@@ -371,7 +371,9 @@ func (s *ConfigService) CheckOutbound(tag string, link string) core.CheckOutboun
 	return corePtr.CheckOutbound(tag, link)
 }
 
-func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initUsers string, loginUser string, hostname string) ([]string, error) {
+// Save applies one object's change. configBase is the ConfigStamp of the config
+// the caller's page was loaded with; a config save from a stale page is refused.
+func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initUsers string, loginUser string, hostname string, configBase string) ([]string, error) {
 	var err error
 	var objs []string = []string{obj}
 	// Set when the config object changed. The restart waits for the commit, or
@@ -438,6 +440,9 @@ func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initU
 	case "endpoints":
 		err = s.EndpointService.Save(tx, act, data)
 	case "config":
+		if err = s.SettingService.checkConfigBase(tx, configBase); err != nil {
+			return nil, err
+		}
 		err = s.SettingService.SaveConfig(tx, data)
 		if err != nil {
 			return nil, err
@@ -491,13 +496,12 @@ func (s *ConfigService) CheckChanges(lu string) (bool, error) {
 		return false, err
 	}
 	if LastUpdate == 0 {
-		db := database.GetDB()
-		var count int64
-		err := db.Model(model.Changes{}).Where("date_time > ?", intLu).Count(&count).Error
-		if err == nil {
-			LastUpdate = time.Now().Unix()
-		}
-		return count > 0, err
+		// The first poll since this process started. Its page was loaded from
+		// an earlier process, whose data may since have been replaced -- by a
+		// restore, say, whose changes log says nothing newer than the page
+		// (#1374) -- so every page reloads once.
+		LastUpdate = time.Now().Unix()
+		return true, nil
 	}
 	return LastUpdate > intLu, nil
 }

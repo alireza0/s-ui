@@ -108,6 +108,7 @@ func (a *ApiService) getData(c *gin.Context) (interface{}, error) {
 			return "", err
 		}
 		data["config"] = json.RawMessage(config)
+		data["configStamp"] = service.ConfigStamp(config)
 		data["clients"] = clients
 		data["tls"] = tlsConfigs
 		data["inbounds"] = inbounds
@@ -173,6 +174,7 @@ func (a *ApiService) LoadPartialData(c *gin.Context, objs []string) error {
 				return err
 			}
 			data[obj] = json.RawMessage(config)
+			data["configStamp"] = service.ConfigStamp(config)
 		case "settings":
 			settings, err := a.SettingService.GetAllSetting()
 			if err != nil {
@@ -358,7 +360,8 @@ func (a *ApiService) Save(c *gin.Context, loginUser string) {
 	act := c.Request.FormValue("action")
 	data := c.Request.FormValue("data")
 	initUsers := c.Request.FormValue("initUsers")
-	objs, err := a.ConfigService.Save(obj, act, json.RawMessage(data), initUsers, loginUser, hostname)
+	configBase := c.Request.FormValue("configBase")
+	objs, err := a.ConfigService.Save(obj, act, json.RawMessage(data), initUsers, loginUser, hostname, configBase)
 	if err != nil {
 		jsonMsg(c, "save", err)
 		return
@@ -434,6 +437,9 @@ func (a *ApiService) ImportDb(c *gin.Context) {
 	if cleared == nil {
 		cleared = []string{}
 	}
+	// Every open page now holds data the restore replaced: make their next
+	// poll fetch it all again. The restart keeps this process (#1374).
+	service.LastUpdate = time.Now().Unix()
 	result := gin.H{"clearedTls": cleared}
 	// The backup brings its own port, path, domain and certificates, so after
 	// the restart the panel may answer somewhere else. Say where, so the page
