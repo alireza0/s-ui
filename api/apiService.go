@@ -423,8 +423,58 @@ func (a *ApiService) ImportDb(c *gin.Context) {
 		return
 	}
 	defer file.Close()
-	err = database.ImportDB(file)
-	jsonMsg(c, "", err)
+	before, beforeErr := a.panelAddress()
+	// clearedTls names the cert/key settings the import emptied because this
+	// server cannot load them; the panel comes back on HTTP for those.
+	cleared, err := database.ImportDB(file)
+	if err != nil {
+		jsonMsg(c, "", err)
+		return
+	}
+	if cleared == nil {
+		cleared = []string{}
+	}
+	result := gin.H{"clearedTls": cleared}
+	// The backup brings its own port, path, domain and certificates, so after
+	// the restart the panel may answer somewhere else. Say where, so the page
+	// can follow it instead of reloading an address nothing listens on.
+	if after, afterErr := a.panelAddress(); afterErr == nil {
+		result["panel"] = after
+		result["panelMoved"] = beforeErr == nil && before != after
+	}
+	jsonObj(c, result, nil)
+}
+
+// panelAddress is where the web server listens, as the settings describe it.
+type panelAddress struct {
+	Domain string `json:"domain"`
+	Port   int    `json:"port"`
+	Path   string `json:"path"`
+	TLS    bool   `json:"tls"`
+}
+
+func (a *ApiService) panelAddress() (panelAddress, error) {
+	var addr panelAddress
+	var err error
+	if addr.Domain, err = a.SettingService.GetWebDomain(); err != nil {
+		return addr, err
+	}
+	if addr.Port, err = a.SettingService.GetPort(); err != nil {
+		return addr, err
+	}
+	if addr.Path, err = a.SettingService.GetWebPath(); err != nil {
+		return addr, err
+	}
+	certFile, err := a.SettingService.GetCertFile()
+	if err != nil {
+		return addr, err
+	}
+	keyFile, err := a.SettingService.GetKeyFile()
+	if err != nil {
+		return addr, err
+	}
+	addr.TLS = certFile != "" && keyFile != ""
+	return addr, nil
 }
 
 func (a *ApiService) Logout(c *gin.Context) {

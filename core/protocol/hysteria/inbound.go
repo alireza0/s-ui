@@ -74,14 +74,16 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	} else {
 		udpTimeout = C.UDPTimeout
 	}
+	graceOptions := quicgrace.Options{Sessions: inbound.quic}
 	service, err := hysteria.NewService[string](hysteria.ServiceOptions{
 		Context:       ctx,
 		Logger:        logger,
 		SendBPS:       sendBps,
 		ReceiveBPS:    receiveBps,
 		XPlusPassword: options.Obfs,
-		// quicgrace: see hysteria2 (qtls.Listen's defaults).
-		TLSConfig:   quicgrace.Wrap(tlsConfig, quicgrace.Options{Sessions: inbound.quic}),
+		// quicgrace: see hysteria2. hysteria.Service.Start wraps the xplus
+		// codec itself and listens with qtls's defaults.
+		TLSConfig:   quicgrace.Wrap(tlsConfig, graceOptions),
 		QUICOptions: buildInboundQUICOptions(options),
 		UDPTimeout:  udpTimeout,
 		Handler:     inbound,
