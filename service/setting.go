@@ -1,7 +1,9 @@
 package service
 
 import (
+	"crypto/tls"
 	"encoding/json"
+	"fmt"
 	"os"
 	"runtime"
 	"strconv"
@@ -228,6 +230,10 @@ func (s *SettingService) GetWebDomain() (string, error) {
 	return s.getString("webDomain")
 }
 
+func (s *SettingService) SetWebDomain(webDomain string) error {
+	return s.setString("webDomain", webDomain)
+}
+
 func (s *SettingService) GetPort() (int, error) {
 	return s.getInt("webPort")
 }
@@ -242,6 +248,54 @@ func (s *SettingService) GetCertFile() (string, error) {
 
 func (s *SettingService) GetKeyFile() (string, error) {
 	return s.getString("webKeyFile")
+}
+
+// SetWebCert changes the panel's certificate and key paths; an empty argument
+// keeps the stored value. The pair has to end up both set or both empty, and a
+// set pair has to load: the web server refuses to start otherwise, and this is
+// what an admin reaches for when the panel is already down.
+func (s *SettingService) SetWebCert(certFile, keyFile string) error {
+	cert, err := s.GetCertFile()
+	if err != nil {
+		return err
+	}
+	key, err := s.GetKeyFile()
+	if err != nil {
+		return err
+	}
+	if certFile != "" {
+		if err := s.fileExists(certFile); err != nil {
+			return fmt.Errorf("cert file %s does not exist", certFile)
+		}
+		cert = certFile
+	}
+	if keyFile != "" {
+		if err := s.fileExists(keyFile); err != nil {
+			return fmt.Errorf("key file %s does not exist", keyFile)
+		}
+		key = keyFile
+	}
+	if (cert == "") != (key == "") {
+		return common.NewError("TLS needs both a certificate and a key: set both, or clear both to serve HTTP")
+	}
+	if cert != "" {
+		if _, err := tls.LoadX509KeyPair(cert, key); err != nil {
+			return fmt.Errorf("certificate and key do not load: %v", err)
+		}
+	}
+	return s.setWebCert(cert, key)
+}
+
+// ClearWebCert empties both paths, so the panel serves HTTP from its next start.
+func (s *SettingService) ClearWebCert() error {
+	return s.setWebCert("", "")
+}
+
+func (s *SettingService) setWebCert(cert, key string) error {
+	if err := s.setString("webCertFile", cert); err != nil {
+		return err
+	}
+	return s.setString("webKeyFile", key)
 }
 
 func (s *SettingService) GetWebPath() (string, error) {
