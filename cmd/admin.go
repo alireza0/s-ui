@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -9,6 +10,8 @@ import (
 	"github.com/alireza0/s-ui/config"
 	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/service"
+
+	"golang.org/x/term"
 )
 
 // confirm asks before an irreversible change. It returns false when there is no
@@ -25,20 +28,30 @@ func confirm(prompt string) bool {
 	return answer == "y" || answer == "yes"
 }
 
-// resetAdmin puts the credentials back to admin/admin.
+// resetAdmin resets the first admin account to the username "admin".
 //
-// assumeYes comes from -yes. Without a prompt, a mistyped command turned a
-// live panel into one with the best-known default credentials in the world,
-// reachable from the internet, with nothing printed that looked like a
-// warning.
+// Interactively it confirms, then asks for the new password twice without
+// echoing it. -yes skips all of that and resets to admin/admin, the historical
+// scripted behaviour, so a script that needs the default still gets it.
 func resetAdmin(assumeYes bool) {
+	newPassword := "admin"
+
 	if !assumeYes {
-		fmt.Println("This resets the first admin account to the username \"admin\" and the password \"admin\".")
-		fmt.Println("Anyone who can reach the panel will be able to log in until you change it.")
+		if !term.IsTerminal(int(os.Stdin.Fd())) {
+			fmt.Println(errNoTerminal)
+			return
+		}
+		fmt.Println("This resets the first admin account to the username \"admin\" with a new password.")
 		if !confirm("Type y to continue: ") {
 			fmt.Println("cancelled")
 			return
 		}
+		password, err := readNewPassword()
+		if err != nil {
+			fmt.Println(err)
+			return
+		}
+		newPassword = password
 	}
 
 	err := database.InitDB(config.GetDBPath())
@@ -48,13 +61,59 @@ func resetAdmin(assumeYes bool) {
 	}
 
 	userService := service.UserService{}
-	err = userService.UpdateFirstUser("admin", "admin")
+	err = userService.UpdateFirstUser("admin", newPassword)
 	if err != nil {
 		fmt.Println("reset admin credentials failed:", err)
 		return
 	}
-	fmt.Println("reset admin credentials success")
-	fmt.Println("Change them now: s-ui admin -username <user> -password <pass>")
+
+	if assumeYes {
+		fmt.Println("reset admin credentials success")
+		fmt.Println("Change them now: s-ui admin -username <user> -password <pass>")
+		return
+	}
+	fmt.Println("reset admin credentials success: username \"admin\" with the new password")
+	warnWeakPassword(newPassword)
+}
+
+var errNoTerminal = errors.New("no terminal to read the new password from: run this in a terminal, or use -username and -password")
+
+// readNewPassword asks for a password twice on the terminal without echoing
+// it. With no terminal it refuses rather than read a visible line: a password
+// typed where it shows up on screen or in a log is not worth having.
+func readNewPassword() (string, error) {
+	fd := int(os.Stdin.Fd())
+	if !term.IsTerminal(fd) {
+		return "", errNoTerminal
+	}
+	fmt.Print("Enter new password: ")
+	first, err := term.ReadPassword(fd)
+	fmt.Println()
+	if err != nil {
+		return "", fmt.Errorf("error reading password: %w", err)
+	}
+	if len(first) == 0 {
+		return "", errors.New("password cannot be empty")
+	}
+	fmt.Print("Confirm new password: ")
+	second, err := term.ReadPassword(fd)
+	fmt.Println()
+	if err != nil {
+		return "", fmt.Errorf("error reading password: %w", err)
+	}
+	// Taken as typed: leading and trailing spaces are part of a password.
+	if string(first) != string(second) {
+		return "", errors.New("passwords do not match")
+	}
+	return string(first), nil
+}
+
+// warnWeakPassword prints, rather than logs, the strength warning: the CLI
+// never initialises the logger.
+func warnWeakPassword(password string) {
+	if warning := service.PasswordStrengthWarning(password); warning != "" {
+		fmt.Println("warning:", warning)
+	}
 }
 
 func updateAdmin(username string, password string) {
@@ -71,6 +130,9 @@ func updateAdmin(username string, password string) {
 			fmt.Println("reset admin credentials failed:", err)
 		} else {
 			fmt.Println("reset admin credentials success")
+			if password != "" {
+				warnWeakPassword(password)
+			}
 		}
 	}
 }
