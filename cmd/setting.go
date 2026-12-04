@@ -31,7 +31,7 @@ func resetSetting() {
 	}
 }
 
-func updateSetting(port int, path string, domain string, certFile string, keyFile string, subPort int, subPath string) {
+func updateSetting(port int, path string, domain string, certFile string, keyFile string, clearCert bool, subPort int, subPath string) {
 	err := database.InitDB(config.GetDBPath())
 	if err != nil {
 		fmt.Println(err)
@@ -64,20 +64,20 @@ func updateSetting(port int, path string, domain string, certFile string, keyFil
 			fmt.Println("set domain success")
 		}
 	}
-	if certFile != "" {
-		err := settingService.SetCertFile(certFile)
-		if err != nil {
-			fmt.Println("set cert file failed:", err)
+	switch {
+	case clearCert && (certFile != "" || keyFile != ""):
+		fmt.Println("set cert failed: -clearCert cannot be combined with -certFile or -keyFile")
+	case clearCert:
+		if err := settingService.ClearWebCert(); err != nil {
+			fmt.Println("clear cert failed:", err)
 		} else {
-			fmt.Println("set cert file success")
+			fmt.Println("clear cert success: the panel serves HTTP after a restart")
 		}
-	}
-	if keyFile != "" {
-		err := settingService.SetKeyFile(keyFile)
-		if err != nil {
-			fmt.Println("set key file failed:", err)
+	case certFile != "" || keyFile != "":
+		if err := settingService.SetWebCert(certFile, keyFile); err != nil {
+			fmt.Println("set cert failed:", err)
 		} else {
-			fmt.Println("set key file success")
+			fmt.Println("set cert success")
 		}
 	}
 	if subPort > 0 {
