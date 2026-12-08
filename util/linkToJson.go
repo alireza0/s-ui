@@ -317,10 +317,39 @@ func hy2(u *url.URL, i int) (*map[string]interface{}, string, error) {
 		hy2["up_mbps"] = up
 	}
 	if obfs == "salamander" || obfs == "gecko" {
-		hy2["obfs"] = map[string]interface{}{
+		settings := map[string]interface{}{
 			"type":     obfs,
 			"password": query.Get("obfs-password"),
 		}
+		hy2["obfs"] = settings
+		if obfs == "gecko" {
+			minSize, maxSize := 512, 1200
+			var err error
+			if query.Has("obfs-min-packet-size") {
+				minSize, err = strconv.Atoi(query.Get("obfs-min-packet-size"))
+				if err != nil {
+					return nil, "", common.NewError("Invalid Gecko minimum packet size")
+				}
+				settings["min_packet_size"] = minSize
+			}
+			if query.Has("obfs-max-packet-size") {
+				maxSize, err = strconv.Atoi(query.Get("obfs-max-packet-size"))
+				if err != nil {
+					return nil, "", common.NewError("Invalid Gecko maximum packet size")
+				}
+				settings["max_packet_size"] = maxSize
+			}
+			if minSize < 1 || minSize > maxSize || maxSize > 2048 {
+				return nil, "", common.NewError("Invalid Gecko packet size range")
+			}
+		}
+	}
+	switch profile := query.Get("bbr-profile"); profile {
+	case "":
+	case "standard", "conservative", "aggressive":
+		hy2["bbr_profile"] = profile
+	default:
+		return nil, "", common.NewError("Invalid Hysteria2 BBR profile")
 	}
 	if len(mport) > 0 {
 		hy2["server_ports"] = strings.Split(mport, ",")
