@@ -48,8 +48,16 @@ func TestHysteria2OptionalGeckoSettings(t *testing.T) {
 		want        map[string]interface{}
 	}{
 		{"defaults", "", map[string]interface{}{}},
+		{"zero minimum", "&obfs-min-packet-size=0", map[string]interface{}{}},
+		{"zero maximum", "&obfs-max-packet-size=0", map[string]interface{}{}},
+		{"zero bounds", "&obfs-min-packet-size=0&obfs-max-packet-size=0", map[string]interface{}{}},
+		{"empty minimum", "&obfs-min-packet-size=", map[string]interface{}{}},
+		{"empty maximum", "&obfs-max-packet-size=", map[string]interface{}{}},
+		{"empty bounds", "&obfs-min-packet-size=&obfs-max-packet-size=", map[string]interface{}{}},
 		{"minimum", "&obfs-min-packet-size=620", map[string]interface{}{"min_packet_size": 620}},
 		{"maximum", "&obfs-max-packet-size=1100", map[string]interface{}{"max_packet_size": 1100}},
+		{"minimum with default maximum", "&obfs-min-packet-size=620&obfs-max-packet-size=0", map[string]interface{}{"min_packet_size": 620}},
+		{"maximum with default minimum", "&obfs-min-packet-size=0&obfs-max-packet-size=1100", map[string]interface{}{"max_packet_size": 1100}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			outbound, _, err := GetOutbound("hy2://test@192.0.2.1:443?obfs=gecko&obfs-password=fixture"+test.query, 0)
@@ -63,6 +71,26 @@ func TestHysteria2OptionalGeckoSettings(t *testing.T) {
 				t.Errorf("Gecko settings = %v, want %v", obfs, test.want)
 			}
 		})
+	}
+}
+
+func TestHysteria2UnknownBBRProfiles(t *testing.T) {
+	for _, scheme := range []string{"hy2", "hysteria2"} {
+		for _, profile := range []string{"bbr2", "Aggressive", "unknown"} {
+			t.Run(scheme+"/"+profile, func(t *testing.T) {
+				uri := scheme + "://test@192.0.2.1:443?bbr-profile=" + profile + "#node"
+				outbound, tag, err := GetOutbound(uri, 0)
+				if err != nil || outbound == nil {
+					t.Fatalf("unknown BBR profile rejected the link: %v", err)
+				}
+				if tag != "node" {
+					t.Errorf("tag = %q, want node", tag)
+				}
+				if _, exists := (*outbound)["bbr_profile"]; exists {
+					t.Error("unknown BBR profile must be omitted")
+				}
+			})
+		}
 	}
 }
 
