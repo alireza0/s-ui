@@ -250,6 +250,7 @@ func naiveLink(
 
 	password, _ := userConfig["password"].(string)
 	username, _ := userConfig["username"].(string)
+	udpOverTCP := naiveUDPOverTCP(inbound)
 
 	baseUri := "http2://"
 	var links []string
@@ -257,6 +258,9 @@ func naiveLink(
 	for _, addr := range addrs {
 		var params []LinkParam
 		params = append(params, LinkParam{"padding", "1"})
+		if udpOverTCP {
+			params = append(params, LinkParam{"uot", "1"})
+		}
 		if tls, ok := addr["tls"].(map[string]interface{}); ok {
 			if sni, ok := tls["server_name"].(string); ok {
 				params = append(params, LinkParam{"peer", sni})
@@ -301,6 +305,22 @@ func naiveLink(
 		}
 	}
 	return links
+}
+
+// naiveUDPOverTCP reads the client setting saved by the GUI in out_json.
+func naiveUDPOverTCP(inbound map[string]interface{}) bool {
+	raw, ok := inbound["out_json"].(json.RawMessage)
+	if !ok || len(raw) == 0 {
+		return false
+	}
+	var outJSON map[string]interface{}
+	if err := json.Unmarshal(raw, &outJSON); err != nil {
+		return false
+	}
+	if options, ok := outJSON["udp_over_tcp"].(map[string]interface{}); ok {
+		return boolOr(options["enabled"])
+	}
+	return boolOr(outJSON["udp_over_tcp"])
 }
 
 // portHoppingParam reads the multi-port range for hysteria.
