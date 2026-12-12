@@ -30,14 +30,6 @@ import (
 //go:embed *
 var content embed.FS
 
-// trustedProxies are the peers whose X-Forwarded-* headers are believed: the
-// loopback and private ranges a reverse proxy in front of the panel lives in.
-var trustedProxies = []string{
-	"127.0.0.0/8", "::1/128",
-	"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7",
-	"169.254.0.0/16", "fe80::/10",
-}
-
 type Server struct {
 	httpServer     *http.Server
 	listener       net.Listener
@@ -66,10 +58,15 @@ func (s *Server) initRouter() (*gin.Engine, error) {
 	engine := gin.Default()
 
 	// gin trusts every proxy by default, so any client could set
-	// X-Forwarded-For and forge the address written to the login log. Only a
-	// loopback or private peer is a plausible reverse proxy; a direct client
-	// from the internet is now reported by its real address.
-	if err := engine.SetTrustedProxies(trustedProxies); err != nil {
+	// X-Forwarded-For and forge the address written to the login log and the
+	// one the login limiter counts against. Only the proxies the operator
+	// named are believed; by default, one on the same host.
+	trusted, err := s.settingService.GetTrustedProxies()
+	if err != nil {
+		logger.Warning("invalid trustedProxies setting, trusting only loopback: ", err)
+		trusted, _ = service.ParseTrustedProxies(service.DefaultTrustedProxies)
+	}
+	if err := api.SetTrustedProxies(engine, trusted); err != nil {
 		return nil, err
 	}
 

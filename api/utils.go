@@ -16,9 +16,10 @@ type Msg struct {
 	Obj     interface{} `json:"obj"`
 }
 
-// getRemoteIp returns the client address, via gin's trusted-proxy handling.
-// Reading X-Forwarded-For directly meant any client could put anything in the
-// login log and in the key the rate limiter counts against.
+// getRemoteIp returns the client address, via gin's trusted-proxy handling
+// (see SetTrustedProxies). Reading X-Forwarded-For directly meant any client
+// could put anything in the login log and in the key the rate limiter counts
+// against.
 func getRemoteIp(c *gin.Context) string {
 	return c.ClientIP()
 }

@@ -31,6 +31,7 @@ func ctxFor(t *testing.T, tls bool, remoteAddr string, headers map[string]string
 // hardcoded false gives the protection away on an HTTPS one.
 func TestRequestIsHTTPS(t *testing.T) {
 	gin.SetMode(gin.TestMode)
+	trustProxies(t, gin.New(), "127.0.0.0/8, ::1, 10.20.0.0/16")
 
 	testCases := []struct {
 		name       string
@@ -42,12 +43,14 @@ func TestRequestIsHTTPS(t *testing.T) {
 		{"plain http", false, "203.0.113.9:5000", nil, false},
 		{"direct tls", true, "203.0.113.9:5000", nil, true},
 
-		// A reverse proxy on the same host or the LAN is the only place the
-		// forwarded scheme is worth anything.
+		// A reverse proxy the operator trusts is the only place the forwarded
+		// scheme is worth anything.
 		{"proxy on loopback", false, "127.0.0.1:5000",
 			map[string]string{"X-Forwarded-Proto": "https"}, true},
-		{"proxy on a private address", false, "10.1.2.3:5000",
+		{"named proxy on a private address", false, "10.20.3.4:5000",
 			map[string]string{"X-Forwarded-Proto": "https"}, true},
+		{"other private address", false, "10.1.2.3:5000",
+			map[string]string{"X-Forwarded-Proto": "https"}, false},
 		{"proxy header casing", false, "127.0.0.1:5000",
 			map[string]string{"X-Forwarded-Proto": "HTTPS"}, true},
 

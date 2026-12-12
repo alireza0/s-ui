@@ -2,7 +2,6 @@ package api
 
 import (
 	"encoding/gob"
-	"net"
 	"net/http"
 	"strings"
 
@@ -56,10 +55,10 @@ func sessionOptions(c *gin.Context, maxAgeMinutes int) sessions.Options {
 // HTTP-only install, and a fixed false gives up the protection on HTTPS ones.
 //
 // Behind a reverse proxy the panel itself speaks plain HTTP, so the forwarded
-// scheme is the only evidence there. It is believed only from a loopback or
-// private peer -- otherwise anyone able to reach an HTTP-only panel directly
-// could set the header and make the browser refuse to send the cookie back,
-// locking the operator out of their own panel.
+// scheme is the only evidence there. It is believed only from a trusted proxy
+// -- otherwise anyone able to reach an HTTP-only panel directly could set the
+// header and make the browser refuse to send the cookie back, locking the
+// operator out of their own panel.
 func requestIsHTTPS(c *gin.Context) bool {
 	if c.Request.TLS != nil {
 		return true
@@ -67,8 +66,7 @@ func requestIsHTTPS(c *gin.Context) bool {
 	if !strings.EqualFold(c.GetHeader("X-Forwarded-Proto"), "https") {
 		return false
 	}
-	ip := net.ParseIP(c.RemoteIP())
-	return ip != nil && (ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast())
+	return isTrustedProxy(c.RemoteIP())
 }
 
 func SetLoginUser(c *gin.Context, userName string, maxAge int) error {

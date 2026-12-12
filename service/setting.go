@@ -81,6 +81,7 @@ var defaultValueMap = map[string]string{
 	"webPath":            "/app/",
 	"webURI":             "",
 	"sessionMaxAge":      "0",
+	"trustedProxies":     DefaultTrustedProxies,
 	"trafficAge":         "30",
 	"statsBucketSeconds": "60",
 	"timeLocation":       "Asia/Tehran",
@@ -588,6 +589,14 @@ func (s *SettingService) Save(tx *gorm.DB, data json.RawMessage) error {
 			}
 			if !strings.HasSuffix(obj, "/") {
 				obj += "/"
+			}
+		}
+
+		// A bad entry would only surface at the next panel start, which then
+		// falls back to the default and ignores the operator's proxy.
+		if key == "trustedProxies" {
+			if obj, err = normalizeTrustedProxies(obj); err != nil {
+				return err
 			}
 		}
 
