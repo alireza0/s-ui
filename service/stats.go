@@ -148,6 +148,10 @@ func (s *StatsService) SaveStats(enableTraffic bool, bucketSeconds int64) error 
 	bucket := now - (now % bucketSeconds)
 	for i := range batch {
 		batch[i].DateTime = bucket
+		// Rows held from a failed cycle still carry the id the insert wrote
+		// back into them. In a later bucket that id belongs to another row, so
+		// keeping it fails this cycle and every one after it.
+		batch[i].Id = 0
 	}
 	err = tx.Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "resource"}, {Name: "tag"}, {Name: "date_time"}, {Name: "direction"}},

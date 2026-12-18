@@ -1,9 +1,16 @@
 package service
 
 import (
+	"io"
+	"math"
+	"net"
 	"testing"
 
+	"github.com/alireza0/s-ui/core"
 	"github.com/alireza0/s-ui/database/model"
+
+	"github.com/sagernet/sing-box/adapter"
+	"gorm.io/gorm"
 )
 
 // Retried cycles fold into one row per (resource, tag, direction) instead of
@@ -25,5 +32,85 @@ func TestMergeStatsFoldsRetries(t *testing.T) {
 		if merged[i].Traffic != want {
 			t.Fatalf("row %d: expected traffic %d, got %d", i, want, merged[i].Traffic)
 		}
+	}
+}
+
+// A cycle that fails at commit is held together with the row ids its insert
+// got back. Retried in a later bucket, those ids used to clash with the rows of
+// the earlier bucket, and no cycle after that could save anything.
+func TestHeldStatsAreSavedInALaterBucket(t *testing.T) {
+	db := clientTestDB(t)
+	alice := createClient(t, db, &model.Client{Enable: true, Name: "alice"})
+
+	prev := corePtr
+	corePtr = core.NewCore()
+	if err := corePtr.Start([]byte(`{"log":{"level":"error"}}`)); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = corePtr.Stop()
+		corePtr = prev
+		statsMu.Lock()
+		pendingStats = nil
+		statsMu.Unlock()
+	})
+	tracker := corePtr.GetInstance().SessionTracker()
+	download := func(n int) {
+		t.Helper()
+		local, remote := net.Pipe()
+		go io.Copy(io.Discard, remote)
+		conn := tracker.RoutedConnection(t.Context(), local, adapter.InboundContext{User: "alice"}, nil, nil)
+		defer conn.Close()
+		if _, err := conn.Write(make([]byte, n)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	held := func() int {
+		statsMu.Lock()
+		defer statsMu.Unlock()
+		return len(pendingStats)
+	}
+	s := &StatsService{}
+
+	// No clock value reaches the end of a bucket this long, so the first two
+	// cycles land in the same one no matter when the test runs.
+	const oneBucket = math.MaxInt64
+	download(100)
+	if err := s.SaveStats(true, oneBucket); err != nil {
+		t.Fatalf("first cycle: %v", err)
+	}
+
+	// The second cycle has its transaction taken away after the insert and
+	// before the commit, the way a full disk fails it.
+	failCommit := true
+	err := db.Callback().Create().After("gorm:create").Register("test:fail_commit", func(tx *gorm.DB) {
+		if failCommit {
+			failCommit = false
+			_ = tx.Statement.ConnPool.(gorm.TxCommitter).Rollback()
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	download(200)
+	_ = s.SaveStats(true, oneBucket)
+	if held() != 1 {
+		t.Fatalf("expected the failed cycle to be held, got %d rows", held())
+	}
+
+	// The third cycle falls into a different bucket.
+	download(300)
+	if err := s.SaveStats(true, 1); err != nil {
+		t.Fatalf("cycle after the failed one: %v", err)
+	}
+	if got := reload(t, db, alice.Id); got.Down != 600 {
+		t.Fatalf("expected alice to be charged 600 bytes, got %d", got.Down)
+	}
+	var saved int64
+	if err := db.Model(model.Stats{}).Select("sum(traffic)").Scan(&saved).Error; err != nil {
+		t.Fatal(err)
+	}
+	if saved != 600 || held() != 0 {
+		t.Fatalf("expected 600 bytes in the statistics and nothing held, got %d and %d rows held", saved, held())
 	}
 }
