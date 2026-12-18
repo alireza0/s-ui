@@ -11,6 +11,7 @@ import (
 	_ "github.com/sagernet/sing-box/experimental/v2rayapi"
 	"github.com/sagernet/sing-box/option"
 	_ "github.com/sagernet/sing-box/transport/v2rayquic"
+	"github.com/sagernet/sing/service"
 )
 
 // Core owns the running sing-box instance. Everything mutable lives behind mu,
@@ -75,8 +76,12 @@ func (c *Core) Start(sbConfig []byte) error {
 		return common.NewErrorf("unmarshal config: %v", err)
 	}
 
+	// A fresh copy of the service registry per box, as sing-box's run command
+	// makes. NewBox registers its parts there, the optional ones (certificate
+	// store, NTP time, cache file) only when the config enables them; in c.ctx
+	// itself they reached every later box, and a deleted CA was still trusted.
 	instance, err := NewBox(Options{
-		Context: c.ctx,
+		Context: service.ExtendContext(c.ctx),
 		Options: opt,
 	})
 	if err != nil {

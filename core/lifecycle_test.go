@@ -4,6 +4,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing/service"
 )
 
 // No inbounds: a real Box builds and starts, binds no ports, cycles cheaply.
@@ -192,4 +195,34 @@ func TestCoreLockConcurrency(t *testing.T) {
 	writers.Wait()
 	close(stop)
 	readers.Wait()
+}
+
+// A part that a box registers only because its config enables it has to end
+// with that box. All boxes once wrote into the registry of Core.ctx, so a CA
+// removed from the certificate section was trusted by each later core for as
+// long as the process ran; NTP time and the cache file stayed the same way.
+func TestCoreRestartDropsCertificateStore(t *testing.T) {
+	c := NewCore()
+	t.Cleanup(func() { _ = c.Stop() })
+
+	const withStore = `{"log":{"level":"error"},"certificate":{"store":"none"}}`
+	if err := c.Start([]byte(withStore)); err != nil {
+		t.Fatalf("start with a certificate store: %v", err)
+	}
+	if service.FromContext[adapter.CertificateStore](c.GetInstance().scope.Context()) == nil {
+		t.Fatal("the box did not register the certificate store it was configured with")
+	}
+	if err := c.Stop(); err != nil {
+		t.Fatalf("stop: %v", err)
+	}
+
+	if err := c.Start([]byte(emptyCoreConfig)); err != nil {
+		t.Fatalf("start without it: %v", err)
+	}
+	if service.FromContext[adapter.CertificateStore](c.GetInstance().scope.Context()) != nil {
+		t.Error("the certificate store of the previous box is still registered")
+	}
+	if service.FromContext[adapter.CertificateStore](c.GetCtx()) != nil {
+		t.Error("a box registered its certificate store in the core's own context")
+	}
 }
