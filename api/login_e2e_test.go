@@ -3,6 +3,7 @@ package api
 import (
 	"crypto/tls"
 	"io"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
@@ -254,5 +255,73 @@ func TestLoginBodyIsLimited(t *testing.T) {
 	// that those refusals were not the lockout answering.
 	if answer := login(t, "application/x-www-form-urlencoded", "user=admin&pass=admin"); !strings.Contains(answer, `"success":true`) {
 		t.Errorf("a login of normal size was refused: %s", answer)
+	}
+}
+
+// checkOutbound is a GET, but it has the server connect to an address taken
+// from the query, so it gets the treatment of a POST. SameSite is no help: a
+// sibling subdomain, or another port of the panel's host, is the same site, and
+// an image loaded from such a page arrives with the session cookie.
+func TestSameOriginGuardsCheckOutbound(t *testing.T) {
+	srv := httptest.NewServer(loginEngine(t))
+	defer srv.Close()
+
+	jar, _ := cookiejar.New(nil)
+	client := srv.Client()
+	client.Jar = jar
+
+	form := url.Values{"user": {"admin"}, "pass": {"admin"}}
+	login, err := http.NewRequest(http.MethodPost, srv.URL+"/api/login", strings.NewReader(form.Encode()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	login.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	login.Header.Set("Origin", srv.URL)
+	resp, err := client.Do(login)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("login status = %d, want 200", resp.StatusCode)
+	}
+
+	// Same host as the panel, but a port it does not listen on.
+	panel, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherPort := "http://" + net.JoinHostPort(panel.Hostname(), "1")
+
+	testCases := []struct {
+		name    string
+		headers map[string]string
+		want    int
+	}{
+		{"the panel's own xhr", map[string]string{"X-Requested-With": "XMLHttpRequest", "Referer": srv.URL + "/app/"}, http.StatusOK},
+		{"the xhr marker alone", map[string]string{"X-Requested-With": "XMLHttpRequest"}, http.StatusOK},
+		{"image on a sibling subdomain", map[string]string{"Referer": "http://blog.example.test/"}, http.StatusForbidden},
+		{"image on another port of the same host", map[string]string{"Referer": otherPort + "/"}, http.StatusForbidden},
+		{"image with the referer withheld", nil, http.StatusForbidden},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := http.NewRequest(http.MethodGet, srv.URL+"/api/checkOutbound?tag=direct&link=http%3A%2F%2F127.0.0.1%3A1%2F", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for k, v := range tc.headers {
+				req.Header.Set(k, v)
+			}
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != tc.want {
+				t.Errorf("status = %d, want %d", resp.StatusCode, tc.want)
+			}
+		})
 	}
 }

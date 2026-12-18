@@ -1,8 +1,10 @@
 package api
 
 import (
+	"net/http"
 	"strings"
 
+	"github.com/alireza0/s-ui/middleware"
 	"github.com/alireza0/s-ui/util/common"
 
 	"github.com/gin-gonic/gin"
@@ -114,6 +116,14 @@ func (a *APIHandler) getHandler(c *gin.Context) {
 	case "singbox-config":
 		a.ApiService.GetSingboxConfig(c)
 	case "checkOutbound":
+		// SameOrigin passes this because it is a GET, yet it is no read: the
+		// server connects to the address given in the query. Unchecked, any
+		// page the session cookie is sent from -- a sibling subdomain, another
+		// port of this host -- could point that at loopback or the LAN.
+		if !middleware.FromOwnPage(c) {
+			c.AbortWithStatus(http.StatusForbidden)
+			return
+		}
 		a.ApiService.GetCheckOutbound(c)
 	default:
 		jsonMsg(c, "failed", common.NewError("unknown action: ", action))
