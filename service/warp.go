@@ -126,7 +126,11 @@ func (s *WarpService) RegisterWarp(ep *model.Endpoint) error {
 		return common.NewError("warp: error accessing peers value")
 	}
 	peer, _ := peerList[0].(map[string]interface{})
-	peerEndpoint, _ := peer["endpoint"].(map[string]interface{})["host"].(string)
+	endpoint, _ := peer["endpoint"].(map[string]interface{})
+	peerEndpoint, ok := endpoint["host"].(string)
+	if !ok {
+		return common.NewError("warp: error accessing peer endpoint value")
+	}
 	peerEpAddress, peerEpPort, err := net.SplitHostPort(peerEndpoint)
 	if err != nil {
 		return err
