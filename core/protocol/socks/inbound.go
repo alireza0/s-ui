@@ -6,6 +6,8 @@ import (
 	"net"
 	"time"
 
+	"github.com/alireza0/s-ui/core/usersession"
+
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/inbound"
 	"github.com/sagernet/sing-box/common/listener"
@@ -34,6 +36,8 @@ type Inbound struct {
 	listener      *listener.Listener
 	authenticator *auth.Authenticator
 	udpTimeout    time.Duration
+	// accepted ends, with the inbound, the connections it is still serving.
+	accepted usersession.Accepted
 }
 
 func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.SocksInboundOptions) (adapter.Inbound, error) {
@@ -60,10 +64,16 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	return inbound, nil
 }
 
+func (h *Inbound) AcceptedConns() *usersession.Accepted {
+	return &h.accepted
+}
+
 func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	if stage != adapter.StartStateStart {
 		return nil
 	}
+	// Added first, so run last: once the listener is closed.
+	scope.Add(h.accepted.Close)
 	err := h.listener.Start()
 	if err != nil {
 		return err
@@ -73,6 +83,10 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 }
 
 func (h *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
+	conn, onClose, ok := h.accepted.Track(conn, onClose)
+	if !ok {
+		return
+	}
 	err := socks.HandleConnectionEx(ctx, conn, std_bufio.NewReader(conn), h.authenticator, adapter.NewUpstreamHandler(metadata, h.newUserConnection, h.streamUserPacketConnection), h.listener, h.udpTimeout, metadata.Source, onClose)
 	N.CloseOnHandshakeFailure(conn, onClose, err)
 	if err != nil {

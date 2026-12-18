@@ -76,6 +76,11 @@ type SessionTracker struct {
 	// nextID only has to be unique among live sessions, so it is a counter
 	// rather than a UUID: this runs on every connection.
 	nextID uint64
+	// retired holds, by tag, what inbounds taken out for a replacement still
+	// serve. The replacement may differ in nothing a client logged in with,
+	// and then those connections are left alone; CloseByInbound ends them
+	// together with the sessions.
+	retired map[string][]*usersession.Accepted
 }
 
 func NewSessionTracker() *SessionTracker {
@@ -84,6 +89,47 @@ func NewSessionTracker() *SessionTracker {
 		outbounds: make(map[string]Counter),
 		users:     make(map[string]Counter),
 		sessions:  make(map[uint64]*Session),
+		retired:   make(map[string][]*usersession.Accepted),
+	}
+}
+
+// retire files the connections of an inbound that was just removed under its
+// tag. Lists already emptied are dropped on the way.
+func (t *SessionTracker) retire(tag string, accepted *usersession.Accepted) {
+	t.access.Lock()
+	defer t.access.Unlock()
+	kept := []*usersession.Accepted{accepted}
+	for _, old := range t.retired[tag] {
+		if !old.Empty() {
+			kept = append(kept, old)
+		}
+	}
+	t.retired[tag] = kept
+}
+
+// takeRetired removes and returns the retired connection lists of a tag, or
+// of every tag for an empty one.
+func (t *SessionTracker) takeRetired(tag string) []*usersession.Accepted {
+	t.access.Lock()
+	defer t.access.Unlock()
+	if tag != "" {
+		taken := t.retired[tag]
+		delete(t.retired, tag)
+		return taken
+	}
+	var taken []*usersession.Accepted
+	for _, lists := range t.retired {
+		taken = append(taken, lists...)
+	}
+	clear(t.retired)
+	return taken
+}
+
+// closeRetired ends what every removed inbound still serves, for a core that
+// is stopping.
+func (t *SessionTracker) closeRetired() {
+	for _, accepted := range t.takeRetired("") {
+		accepted.CloseAll()
 	}
 }
 
@@ -329,8 +375,16 @@ func (t *SessionTracker) takeSessions(match func(*Session) bool) []io.Closer {
 }
 
 // CloseByInbound closes every session of an inbound, for a restart or a config
-// change that invalidates all of them.
+// change that invalidates all of them. The connections that instances of it
+// removed before still hold are closed as well: a keep-alive proxy connection
+// or a multiplex carrier is no session, and the removed instance goes on
+// serving it against the users it was built with.
 func (t *SessionTracker) CloseByInbound(inbound string) int {
+	if inbound != "" {
+		for _, accepted := range t.takeRetired(inbound) {
+			accepted.CloseAll()
+		}
+	}
 	return len(t.takeSessions(func(session *Session) bool {
 		return session.Inbound == inbound
 	}))

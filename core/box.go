@@ -684,7 +684,11 @@ func (s *Box) finishStart() error {
 }
 
 func (s *Box) Close() error {
-	return s.scope.Close()
+	err := s.scope.Close()
+	// Inbounds removed while the core ran are no longer in the scope, but
+	// may still serve connections they had accepted.
+	s.sessionTracker.closeRetired()
+	return err
 }
 
 func (s *Box) Network() adapter.NetworkManager {

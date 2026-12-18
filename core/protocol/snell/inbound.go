@@ -7,6 +7,8 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/alireza0/s-ui/core/usersession"
+
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/inbound"
 	"github.com/sagernet/sing-box/common/listener"
@@ -47,6 +49,8 @@ type Inbound struct {
 	// reading requests from, see CloseUserSessions.
 	sessionAccess sync.Mutex
 	sessions      map[*session]struct{}
+	// accepted ends, with the inbound, the connections it is still serving.
+	accepted usersession.Accepted
 }
 
 // multiUserService is implemented by the v5 and v6 multi-user services. They
@@ -131,10 +135,16 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	return inbound, nil
 }
 
+func (h *Inbound) AcceptedConns() *usersession.Accepted {
+	return &h.accepted
+}
+
 func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	if stage != adapter.StartStateStart {
 		return nil
 	}
+	// Added first, so run last: once the listener is closed.
+	scope.Add(h.accepted.Close)
 	err := h.listener.Start()
 	if err != nil {
 		return err
@@ -153,6 +163,10 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 }
 
 func (h *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
+	conn, onClose, ok := h.accepted.Track(conn, onClose)
+	if !ok {
+		return
+	}
 	// Untracking on return is not too early: the service does not return
 	// while it reuses the connection. Where it returns at once, the request
 	// owns the connection, and closing its routed connection closes this one.

@@ -63,6 +63,8 @@ type MultiInbound struct {
 	// again once that service is gone.
 	usersAccess sync.Mutex
 	users       []option.ShadowsocksUser
+	// accepted ends, with the inbound, the connections it is still serving.
+	accepted usersession.Accepted
 }
 
 // multiUser is what the service hands back on authentication. Carrying the
@@ -145,10 +147,16 @@ func newMultiInbound(ctx context.Context, router adapter.Router, logger log.Cont
 	return inbound, err
 }
 
+func (h *MultiInbound) AcceptedConns() *usersession.Accepted {
+	return &h.accepted
+}
+
 func (h *MultiInbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	if stage != adapter.StartStateStart {
 		return nil
 	}
+	// Added first, so run last: once the listener is closed.
+	scope.Add(h.accepted.Close)
 	err := h.listener.Start()
 	if err != nil {
 		return err
@@ -262,6 +270,10 @@ func (h *MultiInbound) applyUsers() error {
 
 //nolint:staticcheck
 func (h *MultiInbound) NewConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
+	conn, onClose, ok := h.accepted.Track(conn, onClose)
+	if !ok {
+		return
+	}
 	err := h.service.NewConnection(ctx, conn, adapter.UpstreamMetadata(metadata))
 	N.CloseOnHandshakeFailure(conn, onClose, err)
 	if err != nil {

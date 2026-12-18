@@ -1,6 +1,7 @@
 package core
 
 import (
+	"github.com/alireza0/s-ui/core/usersession"
 	"github.com/alireza0/s-ui/logger"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -38,7 +39,18 @@ func (c *Core) RemoveInbound(tag string) error {
 		return err
 	}
 	logger.Info("remove inbound: ", tag)
-	return box.inbound.Remove(tag)
+	// What the inbound has accepted outlives it, for a save that changed
+	// nothing its clients logged in with; CloseByInbound ends it.
+	inbound, found := box.inbound.Get(tag)
+	holder, holds := inbound.(usersession.AcceptedHolder)
+	if found && holds {
+		holder.AcceptedConns().Retire()
+	}
+	err = box.inbound.Remove(tag)
+	if found && holds {
+		box.sessionTracker.retire(tag, holder.AcceptedConns())
+	}
+	return err
 }
 
 func (c *Core) AddOutbound(config []byte) error {
