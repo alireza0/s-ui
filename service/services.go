@@ -85,17 +85,21 @@ func (s *ServicesService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 			}
 		}
 
+		var oldTag string
+		if act == "edit" {
+			// An edit needs its row, core running or not: tx.Save would insert a deleted service again
+			err = tx.Model(model.Service{}).Select("tag").Where("id = ?", srv.Id).First(&oldTag).Error
+			if err != nil {
+				return err
+			}
+		}
+
 		if corePtr.IsRunning() {
 			configData, err := srv.MarshalJSON()
 			if err != nil {
 				return err
 			}
 			if act == "edit" {
-				var oldTag string
-				err = tx.Model(model.Service{}).Select("tag").Where("id = ?", srv.Id).Find(&oldTag).Error
-				if err != nil {
-					return err
-				}
 				err = corePtr.RemoveService(oldTag)
 				if err != nil && err != os.ErrInvalid {
 					return err

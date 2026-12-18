@@ -122,7 +122,8 @@ func (s *InboundService) Save(tx *gorm.DB, act string, data json.RawMessage, ini
 		}
 		var oldTag string
 		if act == "edit" {
-			err = tx.Model(model.Inbound{}).Select("tag").Where("id = ?", inbound.Id).Find(&oldTag).Error
+			// An edit needs its row: tx.Save would insert a deleted inbound again, stripped of its clients
+			err = tx.Model(model.Inbound{}).Select("tag").Where("id = ?", inbound.Id).First(&oldTag).Error
 			if err != nil {
 				return err
 			}

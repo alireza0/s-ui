@@ -76,7 +76,8 @@ func (s *OutboundService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 		}
 		var oldTag string
 		if act == "edit" {
-			err = tx.Model(model.Outbound{}).Select("tag").Where("id = ?", outbound.Id).Find(&oldTag).Error
+			// An edit needs its row: tx.Save would insert a deleted outbound again
+			err = tx.Model(model.Outbound{}).Select("tag").Where("id = ?", outbound.Id).First(&oldTag).Error
 			if err != nil {
 				return err
 			}

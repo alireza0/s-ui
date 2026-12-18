@@ -37,6 +37,13 @@ func (s *TlsService) Save(tx *gorm.DB, action string, data json.RawMessage, host
 		if err != nil {
 			return err
 		}
+		if action == "edit" {
+			// An edit needs its row: tx.Save would insert a deleted TLS config again
+			err = tx.Model(model.Tls{}).Select("id").Where("id = ?", tls.Id).First(&tls.Id).Error
+			if err != nil {
+				return err
+			}
+		}
 		setCertFingerprint(&tls)
 		err = tx.Save(&tls).Error
 		if err != nil {

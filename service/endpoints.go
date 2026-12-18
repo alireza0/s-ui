@@ -73,7 +73,8 @@ func (s *EndpointService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 		}
 		var oldTag string
 		if act == "edit" {
-			err = tx.Model(model.Endpoint{}).Select("tag").Where("id = ?", endpoint.Id).Find(&oldTag).Error
+			// An edit needs its row: tx.Save would insert a deleted endpoint again
+			err = tx.Model(model.Endpoint{}).Select("tag").Where("id = ?", endpoint.Id).First(&oldTag).Error
 			if err != nil {
 				return err
 			}
