@@ -3,6 +3,7 @@ package service
 import (
 	"bytes"
 	"encoding/json"
+	"slices"
 	"strings"
 	"time"
 
@@ -481,6 +482,14 @@ func (s *ClientService) UpdateLinksByInboundChange(tx *gorm.DB, inbounds *[]mode
 	return nil
 }
 
+// Rows per statement for the deplete job. SQLite binds at most 32766 variables
+// in one statement; at 21 per client and 5 per change these stay far below it,
+// so a run with thousands of clients due at once commits instead of failing.
+const (
+	clientSaveBatch    = 500
+	changesInsertBatch = 1000
+)
+
 func (s *ClientService) DepleteClients() ([]uint, error) {
 	var err error
 	var clients []model.Client
@@ -537,7 +546,7 @@ func (s *ClientService) DepleteClients() ([]uint, error) {
 		if err != nil {
 			return nil, err
 		}
-		err = tx.Model(model.Changes{}).Create(&changes).Error
+		err = tx.Model(model.Changes{}).CreateInBatches(&changes, changesInsertBatch).Error
 		if err != nil {
 			return nil, err
 		}
@@ -622,8 +631,8 @@ func (s *ClientService) ResetClients(tx *gorm.DB, dt int64) ([]uint, error) {
 	allClients = append(allClients, resetClients...)
 
 	// Save clients
-	if len(allClients) > 0 {
-		err = tx.Save(allClients).Error
+	for chunk := range slices.Chunk(allClients, clientSaveBatch) {
+		err = tx.Save(chunk).Error
 		if err != nil {
 			return nil, err
 		}
@@ -631,7 +640,7 @@ func (s *ClientService) ResetClients(tx *gorm.DB, dt int64) ([]uint, error) {
 
 	// Save changes
 	if len(changes) > 0 {
-		err = tx.Model(model.Changes{}).Create(&changes).Error
+		err = tx.Model(model.Changes{}).CreateInBatches(&changes, changesInsertBatch).Error
 		if err != nil {
 			return nil, err
 		}

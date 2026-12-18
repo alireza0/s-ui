@@ -2,8 +2,10 @@ package service
 
 import (
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/database/model"
@@ -335,5 +337,64 @@ func TestPeriodicResetKeepsOthersDisabled(t *testing.T) {
 		if got.Up != 0 || got.TotalUp != 200 || got.NextReset != now+30*86400 {
 			t.Errorf("%s: period not rolled forward: up=%d total_up=%d next_reset=%d", got.Name, got.Up, got.TotalUp, got.NextReset)
 		}
+	}
+}
+
+// SQLite binds at most 32766 variables per statement, which is 1560 client
+// rows or 6553 change rows. A deplete run with more than that due used to put
+// them all in one statement, fail with "too many SQL variables" and roll
+// back, again every minute, so nobody was disabled for quota or expiry.
+func TestDepleteClientsWritesInBatches(t *testing.T) {
+	db := clientTestDB(t)
+	s := &ClientService{}
+
+	const dueForReset, expired = 1600, 6600
+	past := time.Now().Add(-time.Hour).Unix()
+	clients := make([]model.Client, 0, dueForReset+expired)
+	for i := 0; i < dueForReset; i++ {
+		clients = append(clients, model.Client{
+			Name:      fmt.Sprintf("reset-%d", i),
+			Enable:    true,
+			AutoReset: true,
+			ResetDays: 30,
+			Up:        100,
+		})
+	}
+	for i := 0; i < expired; i++ {
+		clients = append(clients, model.Client{
+			Name:   fmt.Sprintf("expired-%d", i),
+			Enable: true,
+			Expiry: past,
+		})
+	}
+	for i := range clients {
+		clients[i].Config = json.RawMessage(`{}`)
+		clients[i].Inbounds = json.RawMessage(`[]`)
+		clients[i].Links = json.RawMessage(`[]`)
+	}
+	if err := db.CreateInBatches(&clients, 500).Error; err != nil {
+		t.Fatalf("creating clients: %v", err)
+	}
+
+	if _, err := s.DepleteClients(); err != nil {
+		t.Fatalf("DepleteClients: %v", err)
+	}
+
+	var count int64
+	db.Model(model.Client{}).Where("auto_reset = true AND up = 0 AND total_up = 100 AND next_reset > 0").Count(&count)
+	if count != dueForReset {
+		t.Errorf("%d of %d due clients were reset", count, dueForReset)
+	}
+	db.Model(model.Client{}).Where("enable = false").Count(&count)
+	if count != expired {
+		t.Errorf("%d of %d expired clients were disabled", count, expired)
+	}
+	db.Model(model.Changes{}).Where("actor = ? AND action = ?", "ResetJob", "reset").Count(&count)
+	if count != dueForReset {
+		t.Errorf("%d reset changes recorded, want %d", count, dueForReset)
+	}
+	db.Model(model.Changes{}).Where("actor = ? AND action = ?", "DepleteJob", "disable").Count(&count)
+	if count != expired {
+		t.Errorf("%d disable changes recorded, want %d", count, expired)
 	}
 }
