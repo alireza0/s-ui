@@ -21,6 +21,13 @@ import (
 	"gorm.io/gorm"
 )
 
+// errNoCredentials is returned when enabled clients are assigned to an inbound
+// but not one of them holds credentials for its protocol. The user list must
+// not simply come out empty in that case: a mixed, socks or http inbound with
+// no users accepts everybody without authentication. Such an inbound stays
+// out of the core.
+var errNoCredentials = common.NewError("no client of the inbound has credentials for its protocol")
+
 type InboundService struct {
 	ClientService
 }
@@ -301,6 +308,10 @@ func (s *InboundService) GetAllConfig(db *gorm.DB) ([]json.RawMessage, error) {
 			return nil, err
 		}
 		inboundJson, err = s.addUsers(db, inboundJson, inbound.Id, inbound.Type)
+		if err == errNoCredentials {
+			logger.Warning("inbound ", inbound.Tag, " is left out: ", err)
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -421,12 +432,31 @@ func (s *InboundService) fetchUsers(db *gorm.DB, inboundType string, condition s
 
 	var users []string
 
+	// Nothing guarantees that a client assigned to an inbound has an entry for
+	// its protocol: the config may predate the protocol or come from an API
+	// script, and neither adding an inbound for the client nor a reset that
+	// enables it checks one against the other. Such a client is not a user of
+	// the inbound. Without the json_type filter its json_extract is NULL, which
+	// cannot be scanned into a string, so a single row would break the list for
+	// all clients, and with it every user update of the inbound and the start
+	// of the core.
 	err := db.Raw(
-		fmt.Sprintf(`SELECT json_extract(CAST(clients.config AS TEXT), "$.%s")
-		FROM clients WHERE enable = true AND %s`,
+		fmt.Sprintf(`SELECT json_extract(CAST(clients.config AS TEXT), "$.%[1]s")
+		FROM clients WHERE enable = true AND %[2]s
+		AND json_type(CAST(clients.config AS TEXT), "$.%[1]s") = 'object'`,
 			configKey, condition), args...).Scan(&users).Error
 	if err != nil {
 		return nil, err
+	}
+	if len(users) == 0 {
+		var enabled int64
+		err = db.Raw("SELECT COUNT(*) FROM clients WHERE enable = true AND "+condition, args...).Scan(&enabled).Error
+		if err != nil {
+			return nil, err
+		}
+		if enabled > 0 {
+			return nil, errNoCredentials
+		}
 	}
 	if len(users) == 0 && s.opensWithoutUsers(inboundType, inbound) {
 		// The inbound has clients, only none that is enabled right now
@@ -665,6 +695,15 @@ func (s *InboundService) updateInboundUsers(tx *gorm.DB, box *core.Box, inbound 
 		return nil, err
 	}
 	inboundConfig, err = s.addUsers(tx, inboundConfig, inbound.Id, inbound.Type)
+	if err == errNoCredentials {
+		logger.Warning("inbound ", inbound.Tag, " is taken down: ", err)
+		err = corePtr.RemoveInbound(inbound.Tag)
+		if err != nil && err != os.ErrInvalid {
+			return nil, err
+		}
+		tag := inbound.Tag
+		return func() { box.SessionTracker().CloseByInbound(tag) }, nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -751,6 +790,10 @@ func (s *InboundService) RestartInbounds(tx *gorm.DB, ids []uint) error {
 			return err
 		}
 		inboundConfig, err = s.addUsers(tx, inboundConfig, inbound.Id, inbound.Type)
+		if err == errNoCredentials {
+			logger.Warning("inbound ", inbound.Tag, " is left out: ", err)
+			continue
+		}
 		if err != nil {
 			return err
 		}
