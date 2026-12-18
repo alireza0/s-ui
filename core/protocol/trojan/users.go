@@ -7,12 +7,27 @@ import (
 	"github.com/sagernet/sing/common"
 )
 
-func (h *Inbound) UpdateUsers(users []option.TrojanUser) error {
-	return h.service.UpdateUsers(common.Map(users, func(it option.TrojanUser) string {
+func (h *Inbound) UpdateUsers(users []option.TrojanUser) ([]string, error) {
+	err := h.service.UpdateUsers(common.Map(users, func(it option.TrojanUser) string {
 		return it.Name
 	}), common.Map(users, func(it option.TrojanUser) string {
 		return it.Password
 	}))
+	if err != nil {
+		return nil, err
+	}
+	// A multiplex session authenticates when it is opened and its streams
+	// never do again, so the new list only keeps a replaced credential from
+	// opening further sessions. Those already open with it are cut here, and
+	// their users handed back so that the caller can close the connections
+	// they still hold.
+	return h.sessions.SetLogins(logins(users)), nil
+}
+
+func logins(users []option.TrojanUser) []usersession.Login {
+	return common.Map(users, func(it option.TrojanUser) usersession.Login {
+		return usersession.Login{User: it.Name, Credential: it.Password}
+	})
 }
 
 // CloseUserSessions cuts the multiplex sessions of users no longer enabled on

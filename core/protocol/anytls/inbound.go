@@ -73,6 +73,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	}
 	inbound.service = service
 	inbound.sessions = usersession.NewRegistry()
+	inbound.sessions.SetLogins(logins(options.Users))
 	inbound.listener = listener.New(listener.Options{
 		Context:           ctx,
 		Logger:            logger,

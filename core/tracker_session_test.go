@@ -140,6 +140,33 @@ func TestSessionTrackerCloseByInboundUsers(t *testing.T) {
 	}
 }
 
+func TestSessionTrackerCloseByInboundUser(t *testing.T) {
+	tracker := NewSessionTracker()
+	aliceClient, aliceConn := trackConn(t, tracker, "in", "alice")
+	defer aliceClient.Close()
+	bobClient, bobConn := trackConn(t, tracker, "in", "bob")
+	defer bobClient.Close()
+	defer bobConn.Close()
+	otherClient, otherConn := trackConn(t, tracker, "other", "alice")
+	defer otherClient.Close()
+	defer otherConn.Close()
+
+	// The cut is limited to the one user on the one inbound where the
+	// credential changed.
+	if closed := tracker.CloseByInboundUser("in", "alice"); closed != 1 {
+		t.Fatalf("expected 1 closed session, got %d", closed)
+	}
+	if _, err := aliceConn.Read(make([]byte, 1)); err == nil {
+		t.Fatal("expected alice's connection to be closed")
+	}
+	if sessions := tracker.Sessions(); len(sessions) != 2 {
+		t.Fatalf("expected 2 remaining sessions, got %d", len(sessions))
+	}
+	if tracker.CloseByInboundUser("in", "") != 0 {
+		t.Fatal("expected an empty user name to close nothing")
+	}
+}
+
 func TestSessionTrackerCloseByUser(t *testing.T) {
 	tracker := NewSessionTracker()
 	aliceOne, aliceConnOne := trackConn(t, tracker, "in", "alice")

@@ -32,7 +32,7 @@ type Inbound struct {
 	logger    log.ContextLogger
 	listener  *listener.Listener
 	tlsConfig tls.ServerConfig
-	service   *hysteria.Service[string]
+	service   *hysteria.Service[usersession.Login]
 	sessions  *usersession.Registry
 	quic      *quicgrace.Sessions
 }
@@ -75,7 +75,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		udpTimeout = C.UDPTimeout
 	}
 	graceOptions := quicgrace.Options{Sessions: inbound.quic}
-	service, err := hysteria.NewService[string](hysteria.ServiceOptions{
+	service, err := hysteria.NewService[usersession.Login](hysteria.ServiceOptions{
 		Context:       ctx,
 		Logger:        logger,
 		SendBPS:       sendBps,
@@ -91,20 +91,21 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	if err != nil {
 		return nil, err
 	}
-	userList := make([]string, 0, len(options.Users))
+	userList := make([]usersession.Login, 0, len(options.Users))
 	userPasswordList := make([]string, 0, len(options.Users))
 	for _, user := range options.Users {
-		userList = append(userList, user.Name)
 		var password string
 		if user.AuthString != "" {
 			password = user.AuthString
 		} else {
 			password = string(user.Auth)
 		}
+		userList = append(userList, usersession.Login{User: user.Name, Credential: password})
 		userPasswordList = append(userPasswordList, password)
 	}
 	service.UpdateUsers(userList, userPasswordList)
 	inbound.sessions = usersession.NewRegistry()
+	inbound.sessions.SetLogins(userList)
 	inbound.service = service
 	return inbound, nil
 }
@@ -126,13 +127,18 @@ func (h *Inbound) NewConnectionEx(ctx context.Context, conn net.Conn, source M.S
 	metadata.Source = source
 	metadata.Destination = destination
 	h.logger.InfoContext(ctx, "inbound connection from ", metadata.Source)
-	if userName, _ := auth.UserFromContext[string](ctx); userName != "" {
+	login, _ := auth.UserFromContext[usersession.Login](ctx)
+	if userName := login.User; userName != "" {
 		metadata.User = userName
 		h.sessions.Bind(userName, session)
 		h.sessions.Track(session, closer)
 		h.logger.InfoContext(ctx, "[", userName, "] inbound connection to ", metadata.Destination)
 	} else {
 		h.logger.InfoContext(ctx, "inbound connection to ", metadata.Destination)
+	}
+	if !h.sessions.Current(login) {
+		usersession.Reject(conn, onClose)
+		return
 	}
 	h.router.RouteConnectionEx(ctx, conn, metadata, onClose)
 }
@@ -154,13 +160,18 @@ func (h *Inbound) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, 
 	metadata.Source = source
 	metadata.Destination = destination
 	h.logger.InfoContext(ctx, "inbound packet connection from ", metadata.Source)
-	if userName, _ := auth.UserFromContext[string](ctx); userName != "" {
+	login, _ := auth.UserFromContext[usersession.Login](ctx)
+	if userName := login.User; userName != "" {
 		metadata.User = userName
 		h.sessions.Bind(userName, session)
 		h.sessions.Track(session, closer)
 		h.logger.InfoContext(ctx, "[", userName, "] inbound packet connection to ", metadata.Destination)
 	} else {
 		h.logger.InfoContext(ctx, "inbound packet connection to ", metadata.Destination)
+	}
+	if !h.sessions.Current(login) {
+		usersession.Reject(conn, onClose)
+		return
 	}
 	h.router.RoutePacketConnectionEx(ctx, conn, metadata, onClose)
 }

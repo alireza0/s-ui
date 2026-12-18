@@ -130,6 +130,9 @@ func newMultiInbound(ctx context.Context, router adapter.Router, logger log.Cont
 	inbound.service = service
 	inbound.users = options.Users
 	inbound.sessions = usersession.NewRegistry()
+	inbound.sessions.SetLogins(common.Map(options.Users, func(user option.ShadowsocksUser) usersession.Login {
+		return usersession.Login{User: user.Name, Credential: user.Password}
+	}))
 	inbound.listener = listener.New(listener.Options{
 		Context:                  ctx,
 		Logger:                   logger,
@@ -222,11 +225,22 @@ func (h *MultiInbound) trackManaged(user multiUser, conn io.Closer) (func(), err
 // list becomes the inbound's own configuration and is served. An SSM API
 // service goes through UpdateUsers instead, whose list is only served and
 // never remembered, so that it ends with the service.
-func (h *MultiInbound) SetUsers(users []option.ShadowsocksUser) error {
+//
+// It reports the users whose credential was replaced. A multiplex session
+// authenticates when it is opened and its streams never do again, so the new
+// list only keeps a replaced credential from opening further sessions. Those
+// already open with it are cut here, and their users handed back so that the
+// caller can close the connections they still hold.
+func (h *MultiInbound) SetUsers(users []option.ShadowsocksUser) ([]string, error) {
 	h.usersAccess.Lock()
 	defer h.usersAccess.Unlock()
 	h.users = users
-	return h.applyUsers()
+	if err := h.applyUsers(); err != nil {
+		return nil, err
+	}
+	return h.sessions.SetLogins(common.Map(users, func(it option.ShadowsocksUser) usersession.Login {
+		return usersession.Login{User: it.Name, Credential: it.Password}
+	})), nil
 }
 
 // RestoreUsers serves the users of the inbound's own configuration again in

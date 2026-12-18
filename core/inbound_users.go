@@ -29,34 +29,44 @@ func (c *Core) UpdateInboundUsers(config []byte) (bool, error) {
 	if !found {
 		return false, nil
 	}
+	// The inbound itself cuts the sessions that were opened with a credential
+	// this update replaced, and names their users. The connections those
+	// users have open through the router rest on the same credential and can
+	// outlive a session the inbound had no handle on, so they are closed here.
+	updated := func(replaced []string, err error) (bool, error) {
+		for _, user := range replaced {
+			box.sessionTracker.CloseByInboundUser(inboundConfig.Tag, user)
+		}
+		return true, err
+	}
 	switch options := inboundConfig.Options.(type) {
 	case *option.VLESSInboundOptions:
 		if in, ok := inb.(*suiVless.Inbound); ok {
-			return true, in.UpdateUsers(options.Users)
+			return updated(in.UpdateUsers(options.Users))
 		}
 	case *option.VMessInboundOptions:
 		if in, ok := inb.(*suiVmess.Inbound); ok {
-			return true, in.UpdateUsers(options.Users)
+			return updated(in.UpdateUsers(options.Users))
 		}
 	case *option.TrojanInboundOptions:
 		if in, ok := inb.(*suiTrojan.Inbound); ok {
-			return true, in.UpdateUsers(options.Users)
+			return updated(in.UpdateUsers(options.Users))
 		}
 	case *option.TUICInboundOptions:
 		if in, ok := inb.(*suiTuic.Inbound); ok {
-			return true, in.UpdateUsers(options.Users)
+			return updated(in.UpdateUsers(options.Users))
 		}
 	case *option.HysteriaInboundOptions:
 		if in, ok := inb.(*suiHysteria.Inbound); ok {
-			return true, in.UpdateUsers(options.Users)
+			return updated(in.UpdateUsers(options.Users))
 		}
 	case *option.Hysteria2InboundOptions:
 		if in, ok := inb.(*suiHysteria2.Inbound); ok {
-			return true, in.UpdateUsers(options.Users)
+			return updated(in.UpdateUsers(options.Users))
 		}
 	case *option.AnyTLSInboundOptions:
 		if in, ok := inb.(*suiAnytls.Inbound); ok {
-			return true, in.UpdateUsers(options.Users)
+			return updated(in.UpdateUsers(options.Users))
 		}
 	case *option.SnellInboundOptions:
 		if len(options.Users) == 0 {
@@ -72,7 +82,7 @@ func (c *Core) UpdateInboundUsers(config []byte) (bool, error) {
 			return false, nil
 		}
 		if in, ok := inb.(*suiShadowsocks.MultiInbound); ok {
-			return true, in.SetUsers(options.Users)
+			return updated(in.SetUsers(options.Users))
 		}
 	}
 	return false, nil

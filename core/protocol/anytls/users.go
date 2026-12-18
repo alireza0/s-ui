@@ -9,11 +9,21 @@ import (
 	anytls "github.com/anytls/sing-anytls"
 )
 
-func (h *Inbound) UpdateUsers(users []option.AnyTLSUser) error {
+func (h *Inbound) UpdateUsers(users []option.AnyTLSUser) ([]string, error) {
 	h.service.UpdateUsers(common.Map(users, func(it option.AnyTLSUser) anytls.User {
 		return (anytls.User)(it)
 	}))
-	return nil
+	// Authentication happens once per session, so the new list only keeps a
+	// replaced credential from opening further sessions. Those already open
+	// with it are cut here, and their users handed back so that the caller
+	// can close the connections they still hold.
+	return h.sessions.SetLogins(logins(users)), nil
+}
+
+func logins(users []option.AnyTLSUser) []usersession.Login {
+	return common.Map(users, func(it option.AnyTLSUser) usersession.Login {
+		return usersession.Login{User: it.Name, Credential: it.Password}
+	})
 }
 
 // CloseUserSessions cuts the sessions of users no longer enabled on this

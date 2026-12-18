@@ -9,24 +9,28 @@ import (
 	"github.com/gofrs/uuid/v5"
 )
 
-func (h *Inbound) UpdateUsers(users []option.TUICUser) error {
-	userList := make([]string, 0, len(users))
+func (h *Inbound) UpdateUsers(users []option.TUICUser) ([]string, error) {
+	userList := make([]usersession.Login, 0, len(users))
 	userUUIDList := make([][16]byte, 0, len(users))
 	userPasswordList := make([]string, 0, len(users))
 	for index, user := range users {
 		if user.UUID == "" {
-			return E.New("missing uuid for user ", index)
+			return nil, E.New("missing uuid for user ", index)
 		}
 		userUUID, err := uuid.FromString(user.UUID)
 		if err != nil {
-			return E.Cause(err, "invalid uuid for user ", index)
+			return nil, E.Cause(err, "invalid uuid for user ", index)
 		}
-		userList = append(userList, user.Name)
+		userList = append(userList, usersession.Login{User: user.Name, Credential: userUUID.String() + ":" + user.Password})
 		userUUIDList = append(userUUIDList, userUUID)
 		userPasswordList = append(userPasswordList, user.Password)
 	}
 	h.server.UpdateUsers(userList, userUUIDList, userPasswordList)
-	return nil
+	// Authentication happens once per session, so the new list only keeps a
+	// replaced credential from opening further sessions. Those already open
+	// with it are cut here, and their users handed back so that the caller
+	// can close the connections they still hold.
+	return h.sessions.SetLogins(userList), nil
 }
 
 // CloseUserSessions cuts the sessions of users no longer enabled on this

@@ -116,6 +116,14 @@ type block struct {
 	kick bool
 }
 
+// Login pairs a user with the credential a session presented to authenticate
+// as that user. The name by itself cannot say whether a session may still be
+// served, because a user whose credential was replaced keeps the same name.
+type Login struct {
+	User       string
+	Credential string
+}
+
 // Registry maps a session to the user it authenticated as. One instance per
 // inbound. The name of a session is its client address, with two exceptions: a
 // session that consists of one connection is filed under a key from NewKey,
@@ -125,6 +133,7 @@ type Registry struct {
 	access  sync.Mutex
 	sources map[string]*entry
 	blocked map[string]*block
+	logins  map[Login]struct{}
 	swept   time.Time
 	keys    atomic.Uint64
 }
@@ -360,13 +369,21 @@ func (r *Registry) KickUserSessions(user string) int {
 	if user == "" {
 		return 0
 	}
+	return r.kick(func(e *entry) bool {
+		return e.user == user
+	})
+}
+
+// kick cuts every session that match selects, in the manner KickUserSessions
+// documents. match is called with the lock held and may only read the entry.
+func (r *Registry) kick(match func(e *entry) bool) int {
 	now := time.Now()
 
 	r.access.Lock()
 	var closers []pending
 	kicked := 0
 	for source, e := range r.sources {
-		if e.user != user {
+		if !match(e) {
 			continue
 		}
 		kicked++
@@ -382,4 +399,67 @@ func (r *Registry) KickUserSessions(user string) int {
 
 	r.runClosers(closers)
 	return kicked
+}
+
+// SetLogins replaces the set of logins the inbound accepts. A user who is
+// still listed under the same name but no longer with a login they had before
+// has had a credential replaced, which revokes the old one: the sessions that
+// were opened with it would otherwise go on being served for as long as the
+// client keeps them alive, so that user's sessions are cut. A tracked session
+// not bound to any user yet goes with them, since it may belong to one of
+// them. This is a kick, not a removal, so nobody is locked out and the user
+// simply connects again with the new credential. Users who disappeared
+// entirely are not handled here; they are CloseUsers' business. The result
+// lists the users whose credential was replaced, so that the caller can close
+// the connections they still have open, which rest on the old credential too.
+func (r *Registry) SetLogins(logins []Login) []string {
+	accepted := make(map[Login]struct{}, len(logins))
+	users := make(map[string]struct{}, len(logins))
+	for _, login := range logins {
+		accepted[login] = struct{}{}
+		users[login.User] = struct{}{}
+	}
+
+	r.access.Lock()
+	replaced := make(map[string]struct{})
+	for login := range r.logins {
+		if _, ok := accepted[login]; ok || login.User == "" {
+			continue
+		}
+		if _, ok := users[login.User]; ok {
+			replaced[login.User] = struct{}{}
+		}
+	}
+	r.logins = accepted
+	r.access.Unlock()
+
+	if len(replaced) == 0 {
+		return nil
+	}
+	r.kick(func(e *entry) bool {
+		if e.user == "" {
+			return e.closer != nil
+		}
+		_, ok := replaced[e.user]
+		return ok
+	})
+	names := make([]string, 0, len(replaced))
+	for user := range replaced {
+		names = append(names, user)
+	}
+	return names
+}
+
+// Current reports whether the inbound still accepts login. A QUIC inbound
+// only hears of a session when it opens a stream, so SetLogins has no way to
+// cut one that sat idle while its credential was replaced, or one that moved
+// to another address; those inbounds ask here on every stream instead. They
+// ask after binding the stream, which leaves no gap: either the stream is
+// refused here, or its session is already registered and the SetLogins that
+// replaces its credential finds it and cuts it.
+func (r *Registry) Current(login Login) bool {
+	r.access.Lock()
+	defer r.access.Unlock()
+	_, ok := r.logins[login]
+	return ok
 }

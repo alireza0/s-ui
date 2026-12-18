@@ -303,6 +303,18 @@ func (t *SessionTracker) CloseByInboundUsers(inbound string, keepUsers map[strin
 	}))
 }
 
+// CloseByInboundUser closes what a single user has open on an inbound. It is
+// for a replaced credential: the user remains enabled, but the connections
+// made with the old credential must not survive it.
+func (t *SessionTracker) CloseByInboundUser(inbound string, user string) int {
+	if user == "" {
+		return 0
+	}
+	return len(t.takeSessions(func(session *Session) bool {
+		return session.Inbound == inbound && session.User == user
+	}))
+}
+
 // CloseByUser closes every routed connection of a user across all inbounds.
 func (t *SessionTracker) CloseByUser(user string) int {
 	if user == "" {

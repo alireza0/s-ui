@@ -104,6 +104,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		ConnectionHandler: inbound,
 	})
 	inbound.sessions = usersession.NewRegistry()
+	inbound.sessions.SetLogins(logins(options.Users))
 	return inbound, nil
 }
 

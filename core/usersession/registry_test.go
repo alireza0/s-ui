@@ -382,3 +382,80 @@ func TestIdleSessionIsKeptAndCut(t *testing.T) {
 		t.Fatal("expected the ended session not to be touched")
 	}
 }
+
+// Replacing a credential cuts the sessions that were opened with the old one
+// and leaves everyone else alone. CloseUsers would not cut them, because the
+// user's name is still enabled.
+func TestSetLoginsCutsReplacedCredential(t *testing.T) {
+	registry := NewRegistry()
+	old := Login{User: "alice", Credential: "old"}
+	bobLogin := Login{User: "bob", Credential: "secret"}
+	registry.SetLogins([]Login{old, bobLogin})
+
+	alice := &fakeConn{}
+	bob := &fakeConn{}
+	registry.Track("10.0.0.1:1000", alice)
+	registry.Bind("alice", "10.0.0.1:1000")
+	registry.Track("10.0.0.2:1000", bob)
+	registry.Bind("bob", "10.0.0.2:1000")
+
+	if replaced := registry.SetLogins([]Login{old, bobLogin}); len(replaced) != 0 || alice.closed || bob.closed {
+		t.Fatalf("expected the same list to cut nobody, got %v", replaced)
+	}
+
+	renewed := Login{User: "alice", Credential: "new"}
+	if replaced := registry.SetLogins([]Login{renewed, bobLogin}); len(replaced) != 1 || replaced[0] != "alice" {
+		t.Fatalf("expected only alice to be reported, got %v", replaced)
+	}
+	if !alice.closed {
+		t.Fatal("expected the session opened with the old credential to be closed")
+	}
+	if bob.closed {
+		t.Fatal("expected bob's session to stay open")
+	}
+	if registry.Current(old) {
+		t.Fatal("expected the replaced login to be refused")
+	}
+	if !registry.Current(renewed) || !registry.Current(bobLogin) {
+		t.Fatal("expected the accepted logins to be current")
+	}
+	// No lockout: alice's address is free for the session opened next.
+	if !registry.Allowed("10.0.0.1:1000") {
+		t.Fatal("expected alice to be allowed to connect again")
+	}
+}
+
+// A tracked session that no user is bound to yet may have authenticated with
+// the replaced credential, so it is cut too.
+func TestSetLoginsCutsUnboundSession(t *testing.T) {
+	registry := NewRegistry()
+	registry.SetLogins([]Login{{User: "alice", Credential: "old"}})
+	pending := &fakeConn{}
+	registry.Track("10.0.0.1:1000", pending)
+
+	registry.SetLogins([]Login{{User: "alice", Credential: "new"}})
+	if !pending.closed {
+		t.Fatal("expected the unbound session to be closed")
+	}
+}
+
+// A user who is no longer listed at all is left to CloseUsers and its longer
+// mute.
+func TestSetLoginsLeavesRemovedUser(t *testing.T) {
+	registry := NewRegistry()
+	gone := Login{User: "alice", Credential: "secret"}
+	registry.SetLogins([]Login{gone})
+	alice := &fakeConn{}
+	registry.Track("10.0.0.1:1000", alice)
+	registry.Bind("alice", "10.0.0.1:1000")
+
+	if replaced := registry.SetLogins(nil); len(replaced) != 0 || alice.closed {
+		t.Fatalf("expected the removed user not to be touched, got %v", replaced)
+	}
+	if registry.Current(gone) {
+		t.Fatal("expected the removed login to be refused")
+	}
+	if cut := registry.CloseUsers(map[string]struct{}{}); cut != 1 || !alice.closed {
+		t.Fatalf("expected CloseUsers to cut the removed user, got %d", cut)
+	}
+}
