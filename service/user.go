@@ -274,6 +274,15 @@ func (s *UserService) LoadTokens() ([]byte, error) {
 	}
 	var result []map[string]interface{}
 	for _, t := range tokens {
+		if t.User == nil {
+			// user_id points at no row in users. Nothing enforces that foreign
+			// key, and a restored backup may bring such a row along. A token
+			// without an owner is left out of the list. Reading its username
+			// used to panic, which killed the panel on start and left the
+			// list unchanged after every reload.
+			logger.Warningf("ignoring API token %d: its user does not exist", t.Id)
+			continue
+		}
 		result = append(result, map[string]interface{}{
 			"token":    t.Token,
 			"expiry":   t.Expiry,
@@ -301,6 +310,12 @@ func (s *UserService) AddToken(username string, expiry int64, desc string) (stri
 	err := db.Model(model.User{}).Where("username = ?", username).Select("id").Scan(&userId).Error
 	if err != nil {
 		return "", err
+	}
+	if userId == 0 {
+		// Scan is silent when no row matches. A session still carries the
+		// username it logged in with, so once the account is renamed the
+		// lookup finds nobody and the token used to be saved with user_id 0.
+		return "", common.NewError("user not found, please log in again")
 	}
 	if expiry > 0 {
 		expiry = expiry*86400 + time.Now().Unix()
