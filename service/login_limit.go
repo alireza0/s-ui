@@ -1,6 +1,7 @@
 package service
 
 import (
+	"net/netip"
 	"sync"
 	"time"
 )
@@ -14,6 +15,8 @@ import (
 // Attempts are counted per source address. They are not counted per username,
 // because that would let anyone lock the operator out of their own panel by
 // guessing at their username from somewhere else.
+//
+// For IPv6 the source counted is the /64 and not the address, see loginKey.
 const (
 	maxLoginFailures = 10
 	loginLockout     = 10 * time.Minute
@@ -32,12 +35,34 @@ var (
 	lastSweep     time.Time
 )
 
+// loginKey turns a client address into the key its failures are kept under.
+// An IPv4 address is its own key. An IPv6 address is keyed by its /64, because
+// that is the least a host is routed and the host chooses the lower half of
+// every source address it sends from: keyed by the full address, each guess
+// came from a "new" client and the count never got past one.
+//
+// Parsing with netip means the spelling does not matter either: upper case,
+// a zone or the IPv4-mapped form of an address all end up under the same key.
+// Input that is not an address is used as the key unchanged.
+func loginKey(remoteIP string) string {
+	addr, err := netip.ParseAddr(remoteIP)
+	if err != nil {
+		return remoteIP
+	}
+	addr = addr.Unmap()
+	if addr.Is4() {
+		return addr.String()
+	}
+	prefix, _ := addr.Prefix(64)
+	return prefix.String()
+}
+
 // LoginLockedOut reports whether this address has failed often enough recently
 // to be held off, and for how much longer.
 func LoginLockedOut(remoteIP string) (bool, time.Duration) {
 	loginMu.Lock()
 	defer loginMu.Unlock()
-	return lockedOutLocked(remoteIP, time.Now())
+	return lockedOutLocked(loginKey(remoteIP), time.Now())
 }
 
 func lockedOutLocked(remoteIP string, now time.Time) (bool, time.Duration) {
@@ -57,6 +82,7 @@ func lockedOutLocked(remoteIP string, now time.Time) (bool, time.Duration) {
 // NoteLoginFailure records a failed attempt and reports whether it tripped the
 // lockout.
 func NoteLoginFailure(remoteIP string) bool {
+	remoteIP = loginKey(remoteIP)
 	now := time.Now()
 
 	loginMu.Lock()
@@ -85,6 +111,7 @@ func NoteLoginFailure(remoteIP string) bool {
 
 // NoteLoginSuccess forgets an address's failures.
 func NoteLoginSuccess(remoteIP string) {
+	remoteIP = loginKey(remoteIP)
 	loginMu.Lock()
 	delete(loginAttempts, remoteIP)
 	loginMu.Unlock()

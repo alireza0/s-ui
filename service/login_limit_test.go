@@ -1,6 +1,7 @@
 package service
 
 import (
+	"fmt"
 	"testing"
 	"time"
 )
@@ -106,5 +107,48 @@ func TestOldFailuresDoNotAccumulate(t *testing.T) {
 
 	if NoteLoginFailure(ip) {
 		t.Error("a failure long after the previous ones tripped the lockout")
+	}
+}
+
+// An IPv6 host is routed a /64 at the least and chooses the low 64 bits of
+// each source address. With one counter per full address it could send every
+// guess from a new one, no counter reached the limit and it was never locked
+// out.
+func TestLockoutCountsIPv6BySlash64(t *testing.T) {
+	resetLoginState()
+	for i := 1; i < maxLoginFailures; i++ {
+		if NoteLoginFailure(fmt.Sprintf("2001:db8:bbbb:2::%x", i)) {
+			t.Fatalf("locked out after %d failures, before the limit of %d", i, maxLoginFailures)
+		}
+	}
+	if !NoteLoginFailure("2001:db8:bbbb:2::ffff") {
+		t.Fatalf("the %dth failure from one /64 did not trip the lockout", maxLoginFailures)
+	}
+	if locked, _ := LoginLockedOut("2001:db8:bbbb:2:1234:5678:9abc:def0"); !locked {
+		t.Fatal("an unused address of the offending /64 was not locked out")
+	}
+	if locked, _ := LoginLockedOut("2001:db8:bbbb:3::1"); locked {
+		t.Error("the /64 next to the offending one was locked out")
+	}
+}
+
+// The key of an address must not depend on how the address is spelled, and an
+// IPv4 address that arrives IPv4-mapped must keep a key of its own rather than
+// share one with every other mapped address.
+func TestLoginKey(t *testing.T) {
+	for in, want := range map[string]string{
+		"203.0.113.7":          "203.0.113.7",
+		"::ffff:203.0.113.7":   "203.0.113.7",
+		"::ffff:198.51.100.4":  "198.51.100.4",
+		"2001:db8:bbbb:2::1":   "2001:db8:bbbb:2::/64",
+		"2001:DB8:BBBB:2:0::9": "2001:db8:bbbb:2::/64",
+		"fe80::1%eth0":         "fe80::/64",
+		"::1":                  "::/64",
+		"":                     "",
+		"not an address":       "not an address",
+	} {
+		if got := loginKey(in); got != want {
+			t.Errorf("loginKey(%q) = %q, want %q", in, got, want)
+		}
 	}
 }
