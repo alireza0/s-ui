@@ -93,13 +93,16 @@ func (s *OutboundService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 			if err != nil {
 				return err
 			}
+			// The core replaces an edited outbound in a single step. Were it
+			// removed first, a refusal of the new one would leave the core
+			// without it, with the default on whichever outbound is then first.
 			if act == "edit" {
-				err = corePtr.RemoveOutbound(oldTag)
-				if err != nil && err != os.ErrInvalid {
-					return err
-				}
+				err = corePtr.ReplaceOutbound(oldTag, configData)
 			}
-			err = corePtr.AddOutbound(configData)
+			if act == "new" || err == os.ErrInvalid {
+				// os.ErrInvalid: the core has no outbound with the old tag
+				err = corePtr.AddOutbound(configData)
+			}
 			if err != nil {
 				return err
 			}

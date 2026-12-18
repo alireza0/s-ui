@@ -182,20 +182,9 @@ func (m *OutboundManager) Remove(tag string) error {
 		m.access.Unlock()
 		return os.ErrInvalid
 	}
-	var dependBy []string
-	for _, it := range m.outbounds {
-		if common.Contains(it.Dependencies(), tag) {
-			dependBy = append(dependBy, it.Tag())
-		}
-	}
-	for _, it := range m.endpoint.Endpoints() {
-		if common.Contains(it.Dependencies(), tag) {
-			dependBy = append(dependBy, it.Tag())
-		}
-	}
-	if len(dependBy) > 0 {
+	if err := m.checkDependents(tag); err != nil {
 		m.access.Unlock()
-		return E.New("outbound[", tag, "] is depended by ", strings.Join(dependBy, ", "))
+		return err
 	}
 	delete(m.outboundByTag, tag)
 	m.outbounds = slices.DeleteFunc(slices.Clone(m.outbounds), func(it adapter.Outbound) bool {
@@ -215,6 +204,26 @@ func (m *OutboundManager) Remove(tag string) error {
 		return nil
 	}
 	return m.scopes.close(lifecycle)
+}
+
+// checkDependents names the outbounds and endpoints that still dial through
+// tag, as an error. The caller holds the lock.
+func (m *OutboundManager) checkDependents(tag string) error {
+	var dependBy []string
+	for _, it := range m.outbounds {
+		if common.Contains(it.Dependencies(), tag) {
+			dependBy = append(dependBy, it.Tag())
+		}
+	}
+	for _, it := range m.endpoint.Endpoints() {
+		if common.Contains(it.Dependencies(), tag) {
+			dependBy = append(dependBy, it.Tag())
+		}
+	}
+	if len(dependBy) > 0 {
+		return E.New("outbound[", tag, "] is depended by ", strings.Join(dependBy, ", "))
+	}
+	return nil
 }
 
 func (m *OutboundManager) Create(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, outboundType string, options any) error {
@@ -257,6 +266,85 @@ func (m *OutboundManager) Create(ctx context.Context, router adapter.Router, log
 		if started, _ := m.scopes.current(); started {
 			m.logger.Info("updated default outbound to ", outbound.Tag())
 		}
+	}
+	return nil
+}
+
+// Replace swaps the outbound oldTag for a new one, which takes over its
+// position in the list and, if the old one was the default, the default too.
+// An edit must use this and not Remove followed by Create: Remove gives the
+// default to whichever outbound is then first, and when Create refuses the new
+// outbound nothing brings the old one back.
+//
+// The new outbound is built while the old one is still untouched. The old one
+// is closed before the new one starts, because the two may need the same
+// resources, but it stays registered until the new one has started. If that
+// fails, the tag still resolves to the old outbound and to no other.
+func (m *OutboundManager) Replace(ctx context.Context, router adapter.Router, logger log.ContextLogger, oldTag string, tag string, outboundType string, options any) error {
+	if tag == "" {
+		return os.ErrInvalid
+	}
+	m.access.RLock()
+	old, found := m.outboundByTag[oldTag]
+	m.access.RUnlock()
+	if !found {
+		return os.ErrInvalid
+	}
+	outbound, err := m.registry.CreateOutbound(ctx, router, logger, tag, outboundType, options)
+	if err != nil {
+		return err
+	}
+	if common.Contains(outbound.Dependencies(), oldTag) {
+		// While it starts, that tag still resolves to the outbound being replaced.
+		return E.New("outbound[", tag, "] depends on outbound[", oldTag, "], which it replaces")
+	}
+	replaceable := func() error {
+		if m.outboundByTag[oldTag] != old {
+			return E.New("outbound[", oldTag, "] changed while it was being replaced")
+		}
+		if _, loaded := m.outboundByTag[tag]; loaded && tag != oldTag {
+			return E.New("duplicate outbound tag: ", tag)
+		}
+		return m.checkDependents(oldTag)
+	}
+	m.access.RLock()
+	err = replaceable()
+	m.access.RUnlock()
+	if err != nil {
+		return err
+	}
+	if oldLifecycle, isLifecycle := old.(adapter.Lifecycle); isLifecycle {
+		err = m.scopes.close(oldLifecycle)
+		if err != nil {
+			return err
+		}
+	}
+	lifecycle, isLifecycle := outbound.(adapter.Lifecycle)
+	// Started outside the lock: starting looks the dependencies up again.
+	if started, stage := m.scopes.current(); started && isLifecycle {
+		err = m.scopes.startHot(outboundName(outbound), lifecycle, stage)
+		if err != nil {
+			return err
+		}
+	}
+	m.access.Lock()
+	defer m.access.Unlock()
+	err = replaceable()
+	if err != nil {
+		if isLifecycle {
+			err = E.Append(err, m.scopes.close(lifecycle), func(err error) error {
+				return E.Cause(err, "close ", outboundName(outbound))
+			})
+		}
+		return err
+	}
+	m.outbounds = slices.Clone(m.outbounds)
+	m.outbounds[slices.Index(m.outbounds, old)] = outbound
+	delete(m.outboundByTag, oldTag)
+	m.outboundByTag[tag] = outbound
+	if m.defaultOutbound == old || tag == m.defaultTag {
+		m.defaultOutbound = outbound
+		m.logger.Info("updated default outbound to ", outbound.Tag())
 	}
 	return nil
 }

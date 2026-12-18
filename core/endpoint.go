@@ -63,6 +63,34 @@ func (c *Core) AddOutbound(config []byte) error {
 		outbound_config.Options)
 }
 
+// ReplaceOutbound swaps the outbound oldTag for the one in config, which is
+// what an edit does. It returns os.ErrInvalid when the core has no outbound
+// oldTag.
+func (c *Core) ReplaceOutbound(oldTag string, config []byte) error {
+	box, err := c.running()
+	if err != nil {
+		return err
+	}
+	var outbound_config option.Outbound
+	if err = outbound_config.UnmarshalJSONContext(box.scope.Context(), config); err != nil {
+		return err
+	}
+
+	outboundCtx := adapter.WithContext(box.scope.Context(), &adapter.InboundContext{
+		Outbound: outbound_config.Tag,
+	})
+
+	logger.Info("replace outbound: ", oldTag)
+	return box.outbound.Replace(
+		outboundCtx,
+		box.router,
+		box.logFactory.NewLogger("outbound/"+outbound_config.Type+"["+outbound_config.Tag+"]"),
+		oldTag,
+		outbound_config.Tag,
+		outbound_config.Type,
+		outbound_config.Options)
+}
+
 func (c *Core) RemoveOutbound(tag string) error {
 	box, err := c.running()
 	if err != nil {

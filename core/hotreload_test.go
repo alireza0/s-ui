@@ -3,6 +3,7 @@ package core
 import (
 	"fmt"
 	"net"
+	"os"
 	"strings"
 	"testing"
 )
@@ -118,4 +119,114 @@ func TestHotOutboundDependency(t *testing.T) {
 	if err := c.AddOutbound(base); err != nil {
 		t.Fatalf("re-add base: %v", err)
 	}
+}
+
+// An edit replaces an outbound in the running core. When the core refuses the
+// new one, the old one must stay where it was: it used to be removed first,
+// which gave the default to the first outbound in the list, "direct" on a
+// normal install, until the next restart.
+func TestHotOutboundReplace(t *testing.T) {
+	defaultTag := func(c *Core) string {
+		return c.GetInstance().Outbound().Default().Tag()
+	}
+	tags := func(c *Core) string {
+		var tags []string
+		for _, it := range c.GetInstance().Outbound().Outbounds() {
+			tags = append(tags, it.Type()+":"+it.Tag())
+		}
+		return strings.Join(tags, " ")
+	}
+	const refused = `{"type":"http","tag":"exit","server":"127.0.0.1","server_port":1,"tls":{"enabled":true,"certificate_path":"/nonexistent/exit.crt"}}`
+	const outbounds = `"outbounds":[{"type":"direct","tag":"direct"},{"type":"http","tag":"exit","server":"127.0.0.1","server_port":1}]`
+
+	t.Run("configured default", func(t *testing.T) {
+		c := NewCore()
+		t.Cleanup(func() { _ = c.Stop() })
+		if err := c.Start([]byte(`{"log":{"level":"error"},` + outbounds + `,"route":{"final":"exit"}}`)); err != nil {
+			t.Fatalf("start: %v", err)
+		}
+		if err := c.ReplaceOutbound("exit", []byte(refused)); err == nil {
+			t.Fatal("an outbound with a missing certificate file was accepted")
+		}
+		if got := defaultTag(c); got != "exit" {
+			t.Fatalf("default outbound after a refused replace = %q, want exit", got)
+		}
+		// A selector looks its members up when it starts, so this one is
+		// built and then refused on start
+		if err := c.ReplaceOutbound("exit", []byte(`{"type":"selector","tag":"exit","outbounds":["missing"]}`)); err == nil {
+			t.Fatal("a selector of a missing outbound was accepted")
+		}
+		if got := defaultTag(c); got != "exit" {
+			t.Fatalf("default outbound after a replace refused on start = %q, want exit", got)
+		}
+		if got := tags(c); got != "direct:direct http:exit" {
+			t.Fatalf("outbounds after refused replaces = %q", got)
+		}
+		if err := c.ReplaceOutbound("exit", []byte(`{"type":"socks","tag":"exit","server":"127.0.0.1","server_port":1}`)); err != nil {
+			t.Fatalf("replace: %v", err)
+		}
+		if got := tags(c); got != "direct:direct socks:exit" {
+			t.Fatalf("outbounds after replace = %q", got)
+		}
+		if got := defaultTag(c); got != "exit" {
+			t.Fatalf("default outbound after replace = %q, want exit", got)
+		}
+	})
+
+	// With no route.final the first outbound is the default. An edit keeps
+	// it first, which is where a restart would find it.
+	t.Run("first is default", func(t *testing.T) {
+		c := NewCore()
+		t.Cleanup(func() { _ = c.Stop() })
+		if err := c.Start([]byte(`{"log":{"level":"error"},"outbounds":[{"type":"http","tag":"exit","server":"127.0.0.1","server_port":1},{"type":"direct","tag":"direct"}]}`)); err != nil {
+			t.Fatalf("start: %v", err)
+		}
+		if err := c.ReplaceOutbound("exit", []byte(refused)); err == nil {
+			t.Fatal("an outbound with a missing certificate file was accepted")
+		}
+		if got := defaultTag(c); got != "exit" {
+			t.Fatalf("default outbound after a refused replace = %q, want exit", got)
+		}
+		if err := c.ReplaceOutbound("exit", []byte(`{"type":"socks","tag":"exit2","server":"127.0.0.1","server_port":1}`)); err != nil {
+			t.Fatalf("replace: %v", err)
+		}
+		if got := tags(c); got != "socks:exit2 direct:direct" {
+			t.Fatalf("outbounds after replace = %q", got)
+		}
+		if got := defaultTag(c); got != "exit2" {
+			t.Fatalf("default outbound after replace = %q, want exit2", got)
+		}
+	})
+
+	t.Run("refusals", func(t *testing.T) {
+		c := NewCore()
+		t.Cleanup(func() { _ = c.Stop() })
+		if err := c.Start([]byte(`{"log":{"level":"error"},` + outbounds + `}`)); err != nil {
+			t.Fatalf("start: %v", err)
+		}
+		exit2 := []byte(`{"type":"socks","tag":"exit2","server":"127.0.0.1","server_port":1}`)
+		if err := c.ReplaceOutbound("missing", exit2); err != os.ErrInvalid {
+			t.Fatalf("replace of a missing outbound: %v, want os.ErrInvalid", err)
+		}
+		if err := c.ReplaceOutbound("exit", []byte(`{"type":"socks","tag":"direct","server":"127.0.0.1","server_port":1}`)); err == nil || !strings.Contains(err.Error(), "duplicate") {
+			t.Fatalf("replace took a tag in use: %v", err)
+		}
+		// On start the member would resolve to the very outbound that is
+		// being replaced
+		for _, tag := range []string{"exit", "exit2"} {
+			self := []byte(`{"type":"selector","tag":"` + tag + `","outbounds":["exit"]}`)
+			if err := c.ReplaceOutbound("exit", self); err == nil || !strings.Contains(err.Error(), "depends on") {
+				t.Fatalf("replaced an outbound by one that dials through it: %v", err)
+			}
+		}
+		if err := c.AddOutbound([]byte(`{"type":"selector","tag":"sel","outbounds":["exit"]}`)); err != nil {
+			t.Fatalf("add selector: %v", err)
+		}
+		if err := c.ReplaceOutbound("exit", exit2); err == nil || !strings.Contains(err.Error(), "depended by") {
+			t.Fatalf("replaced an outbound still depended on: %v", err)
+		}
+		if got := tags(c); got != "direct:direct http:exit selector:sel" {
+			t.Fatalf("outbounds after refused replaces = %q", got)
+		}
+	})
 }
