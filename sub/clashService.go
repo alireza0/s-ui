@@ -565,15 +565,20 @@ func resolveProxyGroupTags(groups []map[string]interface{}, proxyTags []string, 
 }
 
 func expandAllProxyTag(proxies []string, proxyTags []string) []string {
-	result := make([]string, 0, len(proxies)+len(proxyTags))
+	// Gather every name first and deduplicate at the end: appendProxyNames
+	// builds a fresh map and slice per call, so one call per name is quadratic.
+	names := make([]string, 0, len(proxies)+len(proxyTags))
+	expanded := false
 	for _, proxy := range proxies {
-		if strings.EqualFold(proxy, "all") {
-			result = appendProxyNames(result, proxyTags)
-		} else {
-			result = appendProxyNames(result, []string{proxy})
+		if !strings.EqualFold(proxy, "all") {
+			names = append(names, proxy)
+		} else if !expanded {
+			// Only the first "all" counts; another one adds no new tag.
+			names = append(names, proxyTags...)
+			expanded = true
 		}
 	}
-	return result
+	return appendProxyNames(nil, names)
 }
 
 func filteredProxyTags(proxyTags []string, filter string) []string {

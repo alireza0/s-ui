@@ -2,6 +2,8 @@ package sub
 
 import (
 	"path/filepath"
+	"reflect"
+	"strconv"
 	"testing"
 
 	"github.com/alireza0/s-ui/database"
@@ -51,5 +53,31 @@ func TestClashDefaultUdpCoversAnytls(t *testing.T) {
 	}
 	if anytls["sni"] != "a.com" {
 		t.Errorf("anytls: sni = %v, want a.com", anytls["sni"])
+	}
+}
+
+// With "Support 'all'" on, each name in a proxy group made the expansion rebuild
+// the list collected so far, so a Clash fetch with tens of thousands of nodes
+// burned minutes of CPU. One pass must do, with order and de-duplication kept.
+func TestExpandAllProxyTagIsLinear(t *testing.T) {
+	got := expandAllProxyTag([]string{"Auto", "b", "", "ALL", "x", "all", "Auto"}, []string{"a", "b", "c"})
+	if want := []string{"Auto", "b", "a", "c", "x"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("expandAllProxyTag = %v, want %v", got, want)
+	}
+
+	// The shape of a default group: each node listed by name, "all" nowhere.
+	tags := make([]string, 2000)
+	for i := range tags {
+		tags[i] = "node-" + strconv.Itoa(i)
+	}
+	proxies := append([]string{"Auto"}, tags...)
+	if got := expandAllProxyTag(proxies, tags); !reflect.DeepEqual(got, proxies) {
+		t.Fatalf("got %d names back, want the %d passed in", len(got), len(proxies))
+	}
+	// Rebuilding per name allocates several times per name; a single pass
+	// needs only a few allocations altogether. Time is not measured.
+	allocs := testing.AllocsPerRun(5, func() { expandAllProxyTag(proxies, tags) })
+	if allocs > float64(len(tags))/10 {
+		t.Fatalf("expanding %d names took %.0f allocations", len(tags), allocs)
 	}
 }
