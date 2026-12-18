@@ -308,6 +308,9 @@ func (s *ClashService) ConvertToClashMeta(outbounds *[]map[string]interface{}, b
 			}
 			if fp := util.CertSha256Hex(util.CertPEMFromTLS(tls)); fp != "" {
 				proxy["fingerprint"] = fp
+			} else if pin, ok := tls["pinSHA256"].(string); ok && pin != "" {
+				// an external link's own pin, set by util.GetOutboundForClash
+				proxy["fingerprint"] = pin
 			}
 			// ech outbounds
 			if ech, ok := tls["ech"].(map[string]interface{}); ok && asBool(ech["enabled"]) {
