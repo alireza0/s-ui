@@ -26,6 +26,11 @@ type componentScopes struct {
 	stage   adapter.StartStage
 	scopes  map[adapter.Lifecycle]*adapter.Scope
 	order   []adapter.Lifecycle
+	// A component registers the close of what it opened only once its start
+	// is done. closeAll therefore turns new starts away and lets the running
+	// ones finish; a scope closed earlier would never close that listener.
+	closed   bool
+	starting sync.WaitGroup
 }
 
 func newComponentScopes(logger log.ContextLogger) componentScopes {
@@ -61,13 +66,19 @@ func (s *componentScopes) start(name string, component adapter.Lifecycle, stage 
 		s.access.Unlock()
 		return E.New("start ", name, ": manager not started")
 	}
+	if s.closed {
+		s.access.Unlock()
+		return E.New("start ", name, ": manager closed")
+	}
 	scope, loaded := s.scopes[component]
 	if !loaded {
 		scope = adapter.NewScope(s.ctx, s.logger)
 		s.scopes[component] = scope
 		s.order = append(s.order, component)
 	}
+	s.starting.Add(1)
 	s.access.Unlock()
+	defer s.starting.Done()
 	return scope.Start(name, component, stage)
 }
 
@@ -105,6 +116,12 @@ func (s *componentScopes) close(component adapter.Lifecycle) error {
 }
 
 func (s *componentScopes) closeAll() error {
+	s.access.Lock()
+	s.closed = true
+	s.access.Unlock()
+	// The manager's context has been cancelled before this runs, so a start
+	// that waits on it returns early.
+	s.starting.Wait()
 	s.access.Lock()
 	order := s.order
 	scopes := s.scopes

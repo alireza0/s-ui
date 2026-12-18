@@ -3,6 +3,7 @@ package manager
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -101,5 +102,68 @@ func TestCloseReturnsErrorOfComponent(t *testing.T) {
 	}
 	if err := scopes.close(component); !errors.Is(err, component.err) {
 		t.Fatalf("close error lost: %v", err)
+	}
+}
+
+type testComponent struct {
+	start func()
+	close func() error
+}
+
+func (c *testComponent) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+	if c.start != nil {
+		c.start()
+	}
+	scope.Add(c.close)
+	return nil
+}
+
+// A component registers its close only at the end of its start. If the manager
+// was closed while a hot-added component was still starting, that close landed
+// in a scope closed already and never ran: the listener outlived the stopped
+// core and kept its port from every later one.
+func TestCloseAllWaitsForStartingComponent(t *testing.T) {
+	logger := log.NewNOPFactory().Logger()
+	root := adapter.NewScope(context.Background(), logger)
+	scopes := newComponentScopes(logger)
+	scopes.attach(adapter.StartStateStart, root)
+
+	starting, opened := make(chan struct{}), make(chan struct{})
+	var closed atomic.Bool
+	component := &testComponent{
+		start: func() {
+			close(starting)
+			<-opened
+		},
+		close: func() error {
+			closed.Store(true)
+			return nil
+		},
+	}
+	started := make(chan error, 1)
+	go func() { started <- scopes.start("component", component, adapter.StartStateStart) }()
+	<-starting
+	stopped := make(chan error, 1)
+	go func() { stopped <- root.Close() }()
+	select {
+	case <-stopped:
+		t.Error("closing the manager returned while a component was still starting")
+		stopped = nil
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(opened)
+	if err := <-started; err != nil {
+		t.Fatal(err)
+	}
+	if stopped != nil {
+		if err := <-stopped; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !closed.Load() {
+		t.Fatal("a component still starting when the manager was closed was left open")
+	}
+	if err := scopes.start("component", &testComponent{close: component.close}, adapter.StartStateStart); err == nil {
+		t.Fatal("a closed manager started a component")
 	}
 }
