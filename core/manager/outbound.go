@@ -25,6 +25,10 @@ type OutboundManager struct {
 	outbounds       []adapter.Outbound
 	outboundByTag   map[string]adapter.Outbound
 	defaultOutbound adapter.Outbound
+	// fallback is the direct outbound built when the core starts with no
+	// outbound at all. The configuration does not contain it, and it is listed
+	// only for as long as nothing else is.
+	fallback adapter.Outbound
 }
 
 func NewOutboundManager(logger log.ContextLogger, registry adapter.OutboundRegistry, endpoint adapter.EndpointManager, defaultTag string) *OutboundManager {
@@ -62,8 +66,21 @@ func (m *OutboundManager) Initialize(defaultOutboundFallback func() (adapter.Out
 		m.outbounds = append(m.outbounds, directOutbound)
 		m.outboundByTag[directOutbound.Tag()] = directOutbound
 		m.defaultOutbound = directOutbound
+		m.fallback = directOutbound
 	}
 	return nil
+}
+
+// configured returns the outbound the configuration holds under a tag. The
+// fallback does not count as one, so it can not be removed by its tag and does
+// not keep that tag from an outbound that is added. The lock must be held by
+// the caller.
+func (m *OutboundManager) configured(tag string) (adapter.Outbound, bool) {
+	outbound, found := m.outboundByTag[tag]
+	if !found || outbound == m.fallback {
+		return nil, false
+	}
+	return outbound, true
 }
 
 func (m *OutboundManager) Start(stage adapter.StartStage, scope *adapter.Scope) error {
@@ -177,7 +194,7 @@ func (m *OutboundManager) Default() adapter.Outbound {
 // dependent keeps dialing through it.
 func (m *OutboundManager) Remove(tag string) error {
 	m.access.Lock()
-	outbound, found := m.outboundByTag[tag]
+	outbound, found := m.configured(tag)
 	if !found {
 		m.access.Unlock()
 		return os.ErrInvalid
@@ -190,6 +207,12 @@ func (m *OutboundManager) Remove(tag string) error {
 	m.outbounds = slices.DeleteFunc(slices.Clone(m.outbounds), func(it adapter.Outbound) bool {
 		return it == outbound
 	})
+	if len(m.outbounds) == 0 && m.fallback != nil {
+		// That was the last one. The fallback stands in again, as it does
+		// after a start without outbounds.
+		m.outbounds = append(m.outbounds, m.fallback)
+		m.outboundByTag[m.fallback.Tag()] = m.fallback
+	}
 	if m.defaultOutbound == outbound {
 		if len(m.outbounds) > 0 {
 			m.defaultOutbound = m.outbounds[0]
@@ -301,7 +324,7 @@ func (m *OutboundManager) Create(ctx context.Context, router adapter.Router, log
 		return err
 	}
 	m.access.RLock()
-	_, loaded := m.outboundByTag[tag]
+	_, loaded := m.configured(tag)
 	m.access.RUnlock()
 	if loaded {
 		return E.New("duplicate outbound tag: ", tag)
@@ -322,7 +345,7 @@ func (m *OutboundManager) Create(ctx context.Context, router adapter.Router, log
 	}
 	m.access.Lock()
 	defer m.access.Unlock()
-	if _, loaded = m.outboundByTag[tag]; loaded {
+	if _, loaded = m.configured(tag); loaded {
 		err = E.New("duplicate outbound tag: ", tag)
 	} else {
 		// Checked once more now that nothing can remove a dependency.
@@ -335,6 +358,19 @@ func (m *OutboundManager) Create(ctx context.Context, router adapter.Router, log
 			})
 		}
 		return err
+	}
+	if m.fallback != nil && m.outboundByTag[m.fallback.Tag()] == m.fallback {
+		// The core was started without outbounds and the fallback is still
+		// listed. The first outbound replaces it and becomes the default below,
+		// as on a start. A fallback that stayed would keep carrying every
+		// connection no rule routes.
+		delete(m.outboundByTag, m.fallback.Tag())
+		m.outbounds = slices.DeleteFunc(slices.Clone(m.outbounds), func(it adapter.Outbound) bool {
+			return it == m.fallback
+		})
+		if m.defaultOutbound == m.fallback {
+			m.defaultOutbound = nil
+		}
 	}
 	m.outbounds = append(slices.Clone(m.outbounds), outbound)
 	m.outboundByTag[tag] = outbound

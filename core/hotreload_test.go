@@ -340,3 +340,61 @@ func TestCheckEndpoint(t *testing.T) {
 		t.Error("the check changed the endpoints of the running core")
 	}
 }
+
+// With no outbound configured, the core starts with a direct one of its own
+// that the panel never shows. The first outbound added to the running core has
+// to replace it, as a restart would: it used to stay the default, and whatever
+// no rule routed left from the panel's host instead of the one listed outbound.
+func TestHotOutboundFallback(t *testing.T) {
+	c := NewCore()
+	t.Cleanup(func() { _ = c.Stop() })
+	if err := c.Start([]byte(emptyCoreConfig)); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	state := func() string {
+		manager := c.GetInstance().Outbound()
+		var tags []string
+		for _, it := range manager.Outbounds() {
+			tags = append(tags, it.Type()+":"+it.Tag())
+		}
+		return strings.Join(tags, " ") + ", default " + manager.Default().Tag()
+	}
+	expect := func(step string, want string) {
+		t.Helper()
+		if got := state(); got != want {
+			t.Fatalf("%s: outbounds %s, want %s", step, got, want)
+		}
+	}
+	exit := []byte(`{"type":"socks","tag":"exit","server":"127.0.0.1","server_port":1}`)
+	expect("start", "direct:direct, default direct")
+	if err := c.AddOutbound(exit); err != nil {
+		t.Fatalf("add exit: %v", err)
+	}
+	expect("first outbound", "socks:exit, default exit")
+	// The fallback no longer holds its tag, and a later outbound does not
+	// take the default
+	if err := c.AddOutbound([]byte(`{"type":"http","tag":"direct","server":"127.0.0.1","server_port":1}`)); err != nil {
+		t.Fatalf("add an outbound named like the fallback: %v", err)
+	}
+	expect("second outbound", "socks:exit http:direct, default exit")
+	if err := c.RemoveOutbound("exit"); err != nil {
+		t.Fatalf("remove exit: %v", err)
+	}
+	expect("first removed", "http:direct, default direct")
+	// Nothing configured is left, so the fallback returns
+	if err := c.RemoveOutbound("direct"); err != nil {
+		t.Fatalf("remove the last outbound: %v", err)
+	}
+	expect("none left", "direct:direct, default direct")
+	// The fallback itself can not be removed
+	if err := c.RemoveOutbound("direct"); err != os.ErrInvalid {
+		t.Fatalf("remove the fallback: %v, want os.ErrInvalid", err)
+	}
+	expect("fallback kept", "direct:direct, default direct")
+
+	// The very first outbound may be named like the fallback, too
+	if err := c.AddOutbound([]byte(`{"type":"socks","tag":"direct","server":"127.0.0.1","server_port":1}`)); err != nil {
+		t.Fatalf("add a first outbound named like the fallback: %v", err)
+	}
+	expect("first outbound, named like the fallback", "socks:direct, default direct")
+}
