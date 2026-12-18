@@ -68,6 +68,13 @@ func (c *Core) running() (*Box, error) {
 // Start builds a box from the config and publishes it. The build and the start
 // run outside the lock -- they bind listeners and take seconds -- and only the
 // publish is locked, so a half-built box is never visible.
+//
+// The box is published ahead of the final stage of its start rather than at
+// the very end. By that stage the inbounds already accept clients, and the
+// stage may block on a remote host with no upper bound. An unpublished box
+// looks like a stopped core to the stats job, the expiry job and every save,
+// so during that wait clients would go uncharged, outlive their quota and
+// expiry, and stay in the core after being deleted.
 func (c *Core) Start(sbConfig []byte) error {
 	var opt option.Options
 	// Returned, not just logged: an empty option set starts a box with zero
@@ -88,7 +95,7 @@ func (c *Core) Start(sbConfig []byte) error {
 		return err
 	}
 
-	if err = instance.Start(); err != nil {
+	if err = instance.start(); err != nil {
 		_ = instance.Close()
 		return err
 	}
@@ -97,6 +104,13 @@ func (c *Core) Start(sbConfig []byte) error {
 	c.instance = instance
 	c.isRunning = true
 	c.mu.Unlock()
+
+	if err = instance.finishStart(); err != nil {
+		// The box is visible by now, so it goes the way of a stopped one:
+		// taken back under the lock first, closed afterwards.
+		_ = c.Stop()
+		return err
+	}
 	return nil
 }
 

@@ -512,11 +512,13 @@ func (s *Box) PreStart() error {
 
 func (s *Box) Start() error {
 	err := s.start()
+	if err == nil {
+		err = s.finishStart()
+	}
 	if err != nil {
 		s.Close()
 		return err
 	}
-	s.logger.Info("sing-box started (", F.Seconds(time.Since(s.createdAt).Seconds()), "s)")
 	return nil
 }
 
@@ -658,10 +660,20 @@ func (s *Box) start() error {
 	if err != nil {
 		return err
 	}
-	err = s.startInternalServices(adapter.StartStateStarted)
+	return nil
+}
+
+// finishStart is the final stage of a start, kept out of start because it may
+// block on a remote host: this is where the Clash API fetches its external UI,
+// without any timeout, and the inbounds have been serving clients ever since
+// StartStateStart. All component managers are fully started at this point, so
+// Core publishes the box after start and before finishStart.
+func (s *Box) finishStart() error {
+	err := s.startInternalServices(adapter.StartStateStarted)
 	if err != nil {
 		return err
 	}
+	s.logger.Info("sing-box started (", F.Seconds(time.Since(s.createdAt).Seconds()), "s)")
 	return nil
 }
 
