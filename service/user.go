@@ -151,7 +151,10 @@ func (s *UserService) EndSession(token string) error {
 }
 
 func (s *UserService) Login(username string, password string, remoteIP string) (string, error) {
-	if locked, remaining := LoginLockedOut(remoteIP); locked {
+	// This already charges the attempt to the address, ahead of the password
+	// comparison and not behind it; BeginLoginAttempt explains why.
+	locked, remaining, tripped := BeginLoginAttempt(remoteIP)
+	if locked {
 		logger.Warning("login refused, too many failures from ", remoteIP)
 		return "", common.NewErrorf("too many failed attempts, try again in %d minute(s)",
 			int(remaining.Minutes())+1)
@@ -159,7 +162,7 @@ func (s *UserService) Login(username string, password string, remoteIP string) (
 
 	user := s.CheckUser(username, password, remoteIP)
 	if user == nil {
-		if NoteLoginFailure(remoteIP) {
+		if tripped {
 			logger.Warning("login locked out for ", remoteIP, " after ", maxLoginFailures, " failed attempts")
 		}
 		// The message stays the same whether the user exists or not.

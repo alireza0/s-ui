@@ -2,6 +2,9 @@ package service
 
 import (
 	"fmt"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -150,5 +153,105 @@ func TestLoginKey(t *testing.T) {
 		if got := loginKey(in); got != want {
 			t.Errorf("loginKey(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+// Admitting an attempt and counting it must be a single step. With the count
+// taken only after the password comparison, a burst of parallel requests was
+// all past the lockout check before any of them had been recorded as failed.
+func TestParallelAttemptsAreLimited(t *testing.T) {
+	resetLoginState()
+	const ip = "203.0.113.7"
+	const burst = 30 * maxLoginFailures
+
+	var admitted, tripped atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < burst; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			locked, _, trip := BeginLoginAttempt(ip)
+			if !locked {
+				admitted.Add(1)
+			}
+			if trip {
+				tripped.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+
+	if got := admitted.Load(); got != maxLoginFailures {
+		t.Errorf("%d of %d parallel attempts were admitted, want %d", got, burst, maxLoginFailures)
+	}
+	if got := tripped.Load(); got != 1 {
+		t.Errorf("the lockout was tripped %d times, want once", got)
+	}
+	if locked, _ := LoginLockedOut(ip); !locked {
+		t.Error("not locked out after the burst")
+	}
+}
+
+// The same burst through Login, which has the bcrypt comparison between being
+// admitted and failing: sending the guesses in parallel must not get more of
+// them compared than sending them one at a time.
+func TestLoginLimitsAParallelBurst(t *testing.T) {
+	resetLoginState()
+	settingTestDB(t)
+	s := &UserService{}
+	if err := s.UpdateFirstUser("admin", "Correct1Horse"); err != nil {
+		t.Fatal(err)
+	}
+	const ip = "203.0.113.7"
+	const burst = 5 * maxLoginFailures
+
+	var compared atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < burst; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := s.Login("admin", "a wrong guess", ip)
+			if err == nil {
+				t.Error("a wrong password was accepted")
+			} else if !strings.Contains(err.Error(), "too many failed attempts") {
+				compared.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+
+	if got := compared.Load(); got != maxLoginFailures {
+		t.Errorf("%d of %d parallel guesses were compared with the password, want %d", got, burst, maxLoginFailures)
+	}
+	if _, err := s.Login("admin", "Correct1Horse", ip); err == nil {
+		t.Error("the right password was accepted from a locked-out address")
+	}
+}
+
+// Counting up front must not cost a successful login anything: it hands its
+// own count back together with the whole record, even when it was the attempt
+// that reached the limit.
+func TestLoginSuccessClearsItsOwnAttempt(t *testing.T) {
+	resetLoginState()
+	settingTestDB(t)
+	s := &UserService{}
+	if err := s.UpdateFirstUser("admin", "Correct1Horse"); err != nil {
+		t.Fatal(err)
+	}
+	const ip = "203.0.113.7"
+
+	for i := 1; i < maxLoginFailures; i++ {
+		NoteLoginFailure(ip)
+	}
+	if _, err := s.Login("admin", "Correct1Horse", ip); err != nil {
+		t.Fatalf("the right password as attempt %d was refused: %v", maxLoginFailures, err)
+	}
+
+	loginMu.Lock()
+	_, present := loginAttempts[ip]
+	loginMu.Unlock()
+	if present {
+		t.Error("the attempt counted for a successful login was kept")
 	}
 }

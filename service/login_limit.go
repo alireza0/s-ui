@@ -79,6 +79,28 @@ func lockedOutLocked(remoteIP string, now time.Time) (bool, time.Duration) {
 	return false, 0
 }
 
+// BeginLoginAttempt replaces LoginLockedOut for a caller that is about to
+// compare a password. An address that is not locked out has the attempt
+// charged to it as a failure straight away, without letting go of the lock in
+// between; tripped says whether that charge reached the limit. A login that
+// turns out to be right undoes it through NoteLoginSuccess.
+//
+// When the failure was only recorded after the comparison, the lockout check
+// and the count were a whole bcrypt apart, and everything that came in during
+// that gap was compared as well: requests sent in parallel from one address
+// went through without any limit.
+func BeginLoginAttempt(remoteIP string) (locked bool, remaining time.Duration, tripped bool) {
+	remoteIP = loginKey(remoteIP)
+	now := time.Now()
+
+	loginMu.Lock()
+	defer loginMu.Unlock()
+	if locked, remaining = lockedOutLocked(remoteIP, now); locked {
+		return true, remaining, false
+	}
+	return false, 0, noteFailureLocked(remoteIP, now)
+}
+
 // NoteLoginFailure records a failed attempt and reports whether it tripped the
 // lockout.
 func NoteLoginFailure(remoteIP string) bool {
@@ -87,6 +109,10 @@ func NoteLoginFailure(remoteIP string) bool {
 
 	loginMu.Lock()
 	defer loginMu.Unlock()
+	return noteFailureLocked(remoteIP, now)
+}
+
+func noteFailureLocked(remoteIP string, now time.Time) bool {
 	sweepLocked(now)
 
 	f := loginAttempts[remoteIP]
