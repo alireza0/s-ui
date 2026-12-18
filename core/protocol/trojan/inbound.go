@@ -258,6 +258,12 @@ func (h *Inbound) fallbackConnection(ctx context.Context, conn net.Conn, metadat
 	metadata.Inbound = h.Tag()
 	metadata.InboundType = h.Type()
 	metadata.Destination = fallbackAddr
+	// This peer never logged in; what it sends is for the fallback server
+	// alone. The router does not sniff a connection that already has a
+	// protocol, so setting one here stops the peer's bytes from picking the
+	// rule: a DNS query matched hijack-dns and got its answer from the core's
+	// resolver. Rules by inbound or destination still apply as they did.
+	metadata.Protocol = "trojan-fallback"
 	h.logger.InfoContext(ctx, "fallback connection to ", fallbackAddr)
 	h.router.RouteConnectionEx(ctx, conn, metadata, onClose)
 }
