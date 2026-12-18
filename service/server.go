@@ -53,8 +53,12 @@ var singboxVersion = func() string {
 
 func (s *ServerService) GetStatus(request string) *map[string]interface{} {
 	status := make(map[string]interface{}, 0)
-	requests := strings.Split(request, ",")
-	for _, req := range requests {
+	// The client chooses how long this list is and how often a name is in it.
+	// Gather every figure at most once and iterate without allocating a slice.
+	for req := range strings.SplitSeq(request, ",") {
+		if _, done := status[req]; done {
+			continue
+		}
 		switch req {
 		case "cpu":
 			status["cpu"] = s.GetCpuPercent()
