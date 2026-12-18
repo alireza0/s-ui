@@ -159,3 +159,69 @@ func TestAntiProbingSubInvalidNameGeneric400(t *testing.T) {
 		t.Errorf("GET enabled client: status %d, want 200", status)
 	}
 }
+
+// Custom subscription headers are the operator's own and tend to hold URLs
+// under the subscription domain (Profile-Web-Page-Url, Support-Url, ...).
+// Only a served subscription may carry them. If the 403 of the domain
+// check, the 404 of an unknown path or the 400 of an unknown client sent
+// them too, a scanner that knows nothing but the address would read from
+// the refusal the domain it was refused for not naming.
+func TestAntiProbingCustomHeadersOnlyOnSubscriptions(t *testing.T) {
+	antiProbingDB(t)
+	antiProbingSeedClients(t)
+
+	const domain = "sub.hidden.example"
+	for key, value := range map[string]string{
+		"subDomain":        domain,
+		"subCustomHeaders": "Profile-Web-Page-Url: https://" + domain + "/account\nProfile-Title: custom",
+	} {
+		if err := database.GetDB().Create(&model.Setting{Key: key, Value: value}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	engine, subPath := antiProbingSubEngine(t)
+	do := func(method, path, host string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, nil)
+		req.Host = host
+		resp := httptest.NewRecorder()
+		engine.ServeHTTP(resp, req)
+		return resp
+	}
+
+	for _, refused := range []struct {
+		method, path, host string
+		status             int
+	}{
+		{http.MethodGet, "/", "203.0.113.5:2096", http.StatusForbidden},
+		{http.MethodGet, subPath + "regression-real", "203.0.113.5:2096", http.StatusForbidden},
+		{http.MethodGet, "/", domain, http.StatusNotFound},
+		{http.MethodGet, subPath + "no-such-client", domain, http.StatusBadRequest},
+		{http.MethodGet, subPath + "regression-off", domain, http.StatusBadRequest},
+		{http.MethodHead, subPath + "no-such-client", domain, http.StatusBadRequest},
+	} {
+		resp := do(refused.method, refused.path, refused.host)
+		if resp.Code != refused.status {
+			t.Errorf("%s %s (Host %s): status %d, want %d", refused.method, refused.path, refused.host, resp.Code, refused.status)
+		}
+		if values, ok := resp.Header()["Profile-Web-Page-Url"]; ok {
+			t.Errorf("%s %s (Host %s): custom header on a %d (%v), want none", refused.method, refused.path, refused.host, resp.Code, values)
+		}
+	}
+
+	// Control: a subscription that is served has them, for GET as for HEAD,
+	// and where a custom header shares its name with a built-in one the
+	// built-in one is still what goes out.
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		resp := do(method, subPath+"regression-real", domain)
+		if resp.Code != http.StatusOK {
+			t.Fatalf("%s subscription: status %d, want 200", method, resp.Code)
+		}
+		if got, want := resp.Header().Get("Profile-Web-Page-Url"), "https://"+domain+"/account"; got != want {
+			t.Errorf("%s subscription: Profile-Web-Page-Url %q, want %q", method, got, want)
+		}
+		if got := resp.Header().Get("Profile-Title"); got == "custom" {
+			t.Errorf("%s subscription: custom Profile-Title replaced the built-in one", method)
+		}
+	}
+}

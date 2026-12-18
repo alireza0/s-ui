@@ -15,10 +15,11 @@ type SubHandler struct {
 	SubService
 	JsonService
 	ClashService
+	customHeaders []customHeader
 }
 
-func NewSubHandler(g *gin.RouterGroup) {
-	a := &SubHandler{}
+func NewSubHandler(g *gin.RouterGroup, customHeaders ...customHeader) {
+	a := &SubHandler{customHeaders: customHeaders}
 	a.initRouter(g)
 }
 
@@ -74,6 +75,14 @@ func (s *SubHandler) subHeaders(c *gin.Context) {
 }
 
 func (s *SubHandler) addHeaders(c *gin.Context, headers []string) {
+	// Custom headers from the settings are part of a subscription, so they
+	// are written here, next to the built-in ones, and not for the whole
+	// engine: there they were also sent with the 403 of the domain check
+	// and with the 404/400 for an unknown path or client. They come first
+	// so that a built-in header below still wins over one of the same name.
+	for _, h := range s.customHeaders {
+		c.Writer.Header().Set(h.key, h.value)
+	}
 	c.Writer.Header().Set("Subscription-Userinfo", headers[0])
 	c.Writer.Header().Set("Profile-Update-Interval", headers[1])
 	c.Writer.Header().Set("Profile-Title", headers[2])
