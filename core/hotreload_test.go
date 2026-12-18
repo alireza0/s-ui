@@ -398,3 +398,41 @@ func TestHotOutboundFallback(t *testing.T) {
 	}
 	expect("first outbound, named like the fallback", "socks:direct, default direct")
 }
+
+// An outbound and an endpoint cannot hold the same tag: a lookup by tag finds
+// the outbound first, so an outbound hot-added under an endpoint's tag would
+// take over route.final and every rule that names it. The reverse add is
+// refused as well, as sing-box does for a whole config with such a pair.
+func TestHotOutboundEndpointShareTags(t *testing.T) {
+	c := NewCore()
+	t.Cleanup(func() { _ = c.Stop() })
+	if err := c.Start([]byte(`{"log":{"level":"error"},"route":{"final":"wg"},"endpoints":[` + hotTestEndpoint("wg") + `]}`)); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	final := c.GetInstance().Outbound().Default()
+	if final.Type() != "wireguard" {
+		t.Fatalf("route.final is %s[%s]", final.Type(), final.Tag())
+	}
+	err := c.AddOutbound([]byte(`{"type":"direct","tag":"wg"}`))
+	if err == nil || !strings.Contains(err.Error(), "duplicate outbound/endpoint tag") {
+		t.Fatalf("an outbound took the tag of an endpoint: %v", err)
+	}
+	if now := c.GetInstance().Outbound().Default(); now != final {
+		t.Fatalf("route.final moved to %s[%s]", now.Type(), now.Tag())
+	}
+	if err = c.AddOutbound([]byte(`{"type":"direct","tag":"out"}`)); err != nil {
+		t.Fatalf("add outbound: %v", err)
+	}
+	err = c.AddEndpoint([]byte(hotTestEndpoint("out")))
+	if err == nil || !strings.Contains(err.Error(), "duplicate outbound/endpoint tag") {
+		t.Fatalf("an endpoint took the tag of an outbound: %v", err)
+	}
+	if err = c.AddEndpoint([]byte(hotTestEndpoint("wg2"))); err != nil {
+		t.Fatalf("add endpoint: %v", err)
+	}
+}
+
+func hotTestEndpoint(tag string) string {
+	return `{"type":"wireguard","tag":"` + tag + `","address":["10.0.0.2/32"],` +
+		`"private_key":"8I9OMDoO5jlvbSraQFxIvUAoluHrM8izP+xuBuT9jFg=","peers":[]}`
+}

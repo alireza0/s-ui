@@ -2,6 +2,7 @@ package service
 
 import (
 	"encoding/json"
+	"gorm.io/gorm"
 	"strings"
 	"testing"
 
@@ -130,4 +131,69 @@ func TestRouteReferencesPreferredBy(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "route.rules[0]") {
 		t.Errorf("an endpoint named by preferred_by was deleted: %v", err)
 	}
+}
+
+// sing-box keeps outbounds and endpoints in one tag namespace and refuses a
+// config that has a tag in both. They live in two tables here, so each save
+// must consult the other table; with the core stopped it is the only check.
+func TestOutboundEndpointShareTags(t *testing.T) {
+	db := clientTestDB(t)
+	prev := corePtr
+	corePtr = core.NewCore()
+	t.Cleanup(func() { corePtr = prev })
+
+	if err := db.Create(&model.Outbound{Type: "direct", Tag: "proxy", Options: json.RawMessage(`{}`)}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&model.Endpoint{Type: "wireguard", Tag: "wg", Options: json.RawMessage(`{}`)}).Error; err != nil {
+		t.Fatal(err)
+	}
+	var proxy model.Outbound
+	if err := db.Where("tag = ?", "proxy").First(&proxy).Error; err != nil {
+		t.Fatal(err)
+	}
+	var wg model.Endpoint
+	if err := db.Where("tag = ?", "wg").First(&wg).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	outbounds := OutboundService{}
+	endpoints := EndpointService{}
+	save := func(save func(*gorm.DB, string, json.RawMessage) error, act string, id uint, kind string, tag string) error {
+		data, _ := json.Marshal(map[string]any{"id": id, "type": kind, "tag": tag})
+		return save(db, act, data)
+	}
+	expectRefused := func(t *testing.T, err error, want string) {
+		t.Helper()
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("expected %q, got %v", want, err)
+		}
+	}
+
+	t.Run("new outbound with the tag of an endpoint", func(t *testing.T) {
+		expectRefused(t, save(outbounds.Save, "new", 0, "direct", "wg"), "already used by an endpoint")
+	})
+	t.Run("outbound renamed to the tag of an endpoint", func(t *testing.T) {
+		expectRefused(t, save(outbounds.Save, "edit", proxy.Id, "direct", "wg"), "already used by an endpoint")
+	})
+	t.Run("new endpoint with the tag of an outbound", func(t *testing.T) {
+		expectRefused(t, save(endpoints.Save, "new", 0, "wireguard", "proxy"), "already used by an outbound")
+	})
+	t.Run("endpoint renamed to the tag of an outbound", func(t *testing.T) {
+		expectRefused(t, save(endpoints.Save, "edit", wg.Id, "wireguard", "proxy"), "already used by an outbound")
+	})
+	t.Run("tags of their own", func(t *testing.T) {
+		if err := save(outbounds.Save, "new", 0, "direct", "proxy2"); err != nil {
+			t.Fatalf("new outbound: %v", err)
+		}
+		if err := save(outbounds.Save, "edit", proxy.Id, "direct", "proxy"); err != nil {
+			t.Fatalf("edit outbound: %v", err)
+		}
+		if err := save(endpoints.Save, "new", 0, "wireguard", "wg2"); err != nil {
+			t.Fatalf("new endpoint: %v", err)
+		}
+		if err := save(endpoints.Save, "edit", wg.Id, "wireguard", "wg"); err != nil {
+			t.Fatalf("edit endpoint: %v", err)
+		}
+	})
 }

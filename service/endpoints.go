@@ -94,6 +94,10 @@ func (s *EndpointService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 		if err != nil {
 			return err
 		}
+		err = checkTagUnused(tx, model.Outbound{}, "outbound", endpoint.Tag)
+		if err != nil {
+			return err
+		}
 		var oldTag string
 		if act == "edit" {
 			// An edit needs its row: tx.Save would insert a deleted endpoint again

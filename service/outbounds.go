@@ -74,6 +74,10 @@ func (s *OutboundService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 			// imported subscription can carry one) would pick the row itself.
 			outbound.Id = 0
 		}
+		err = checkTagUnused(tx, model.Endpoint{}, "endpoint", outbound.Tag)
+		if err != nil {
+			return err
+		}
 		var oldTag string
 		if act == "edit" {
 			// An edit needs its row: tx.Save would insert a deleted outbound again

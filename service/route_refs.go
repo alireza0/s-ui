@@ -121,3 +121,18 @@ func checkRouteReferences(tx *gorm.DB, kind string, tag string) error {
 	}
 	return common.NewErrorf("%s [%s] is used by %s; update the route first", kind, tag, strings.Join(refs, ", "))
 }
+
+// checkTagUnused refuses tag when the other table (outbounds for an endpoint,
+// endpoints for an outbound) already has a row with it. sing-box keeps both
+// kinds in one tag namespace: it does not load a config that has a tag twice,
+// and a running core resolves such a tag to the outbound, not the endpoint.
+func checkTagUnused(tx *gorm.DB, other interface{}, kind string, tag string) error {
+	var count int64
+	if err := tx.Model(other).Where("tag = ?", tag).Count(&count).Error; err != nil {
+		return err
+	}
+	if count > 0 {
+		return common.NewErrorf("tag [%s] is already used by an %s", tag, kind)
+	}
+	return nil
+}

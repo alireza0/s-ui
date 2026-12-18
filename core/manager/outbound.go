@@ -329,6 +329,11 @@ func (m *OutboundManager) Create(ctx context.Context, router adapter.Router, log
 	if loaded {
 		return E.New("duplicate outbound tag: ", tag)
 	}
+	// The tag namespace is shared with the endpoints, and Outbound() resolves
+	// an outbound before an endpoint: one created here would shadow it.
+	if _, loaded = m.endpoint.Get(tag); loaded {
+		return E.New("duplicate outbound/endpoint tag: ", tag)
+	}
 	m.access.RLock()
 	err = m.checkDependencies(outbound)
 	m.access.RUnlock()
@@ -345,8 +350,11 @@ func (m *OutboundManager) Create(ctx context.Context, router adapter.Router, log
 	}
 	m.access.Lock()
 	defer m.access.Unlock()
-	if _, loaded = m.configured(tag); loaded {
-		err = E.New("duplicate outbound tag: ", tag)
+	if _, loaded = m.configured(tag); !loaded {
+		_, loaded = m.endpoint.Get(tag)
+	}
+	if loaded {
+		err = E.New("duplicate outbound/endpoint tag: ", tag)
 	} else {
 		// Checked once more now that nothing can remove a dependency.
 		err = m.checkDependencies(outbound)

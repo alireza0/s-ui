@@ -5,6 +5,7 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/option"
+	E "github.com/sagernet/sing/common/exceptions"
 )
 
 // Each method below takes the live box once via running() and then works from
@@ -108,6 +109,11 @@ func (c *Core) AddEndpoint(config []byte) error {
 	var endpoint_config option.Endpoint
 	if err = endpoint_config.UnmarshalJSONContext(box.scope.Context(), config); err != nil {
 		return err
+	}
+	// The tag namespace is shared with the outbounds, which the endpoint
+	// manager cannot see; checked here, before the endpoint is built.
+	if _, loaded := box.outbound.Outbound(endpoint_config.Tag); loaded {
+		return E.New("duplicate outbound/endpoint tag: ", endpoint_config.Tag)
 	}
 
 	return box.endpoint.Create(
