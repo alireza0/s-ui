@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"reflect"
 	"strconv"
 	"strings"
 
@@ -123,12 +124,14 @@ func (s *InboundService) Save(tx *gorm.DB, act string, data json.RawMessage, ini
 			}
 		}
 		var oldTag string
+		var old model.Inbound
 		if act == "edit" {
 			// An edit needs its row: tx.Save would insert a deleted inbound again, stripped of its clients
-			err = tx.Model(model.Inbound{}).Select("tag").Where("id = ?", inbound.Id).First(&oldTag).Error
+			err = tx.Model(model.Inbound{}).Where("id = ?", inbound.Id).First(&old).Error
 			if err != nil {
 				return err
 			}
+			oldTag = old.Tag
 		}
 
 		if corePtr.IsRunning() {
@@ -137,8 +140,14 @@ func (s *InboundService) Save(tx *gorm.DB, act string, data json.RawMessage, ini
 				if err != nil && err != os.ErrInvalid {
 					return err
 				}
-				// Removing the listener leaves accepted connections open
-				if box := corePtr.GetInstance(); box != nil && !inbound.Enable {
+				// Closing the listener does not end the connections it has
+				// accepted. Those were authenticated once, against the stored
+				// inbound, and nothing asks them again, so an edit that takes
+				// their credentials away has to end them here. A rename does
+				// too: sessions carry the tag they arrived under, and every
+				// later close searches for the new one.
+				if box := corePtr.GetInstance(); box != nil &&
+					(!inbound.Enable || oldTag != inbound.Tag || ownCredentialsChanged(&old, &inbound)) {
 					box.SessionTracker().CloseByInbound(oldTag)
 				}
 			}
@@ -206,6 +215,10 @@ func (s *InboundService) Save(tx *gorm.DB, act string, data json.RawMessage, ini
 			err = corePtr.RemoveInbound(tag)
 			if err != nil && err != os.ErrInvalid {
 				return err
+			}
+			// Nothing admits the accepted connections any more
+			if box := corePtr.GetInstance(); box != nil {
+				box.SessionTracker().CloseByInbound(tag)
 			}
 		}
 		var id uint
@@ -337,6 +350,32 @@ func (s *InboundService) lockedUser(inboundType string) json.RawMessage {
 	}
 	userJson, _ := json.Marshal(user)
 	return userJson
+}
+
+// ownCredentials lists the options by which an inbound itself decides whom
+// to let in, besides or in place of its assigned clients: the shared key of
+// a shadowsocks, snell or shadowtls v2 inbound, the destinations of a
+// shadowsocks relay, and the version that selects which of these apply.
+// Clients are kept up to date by UpdateInboundsUsers; these options change
+// in no other way than by saving the inbound.
+var ownCredentials = []string{"method", "password", "psk", "destinations", "managed", "version"}
+
+func ownCredentialsChanged(old *model.Inbound, edited *model.Inbound) bool {
+	// Reality keys and client certificates belong to the TLS profile
+	if old.Type != edited.Type || old.TlsId != edited.TlsId {
+		return true
+	}
+	var oldOptions, newOptions map[string]interface{}
+	// Unreadable options cannot be shown to be the same, so they differ
+	if json.Unmarshal(old.Options, &oldOptions) != nil || json.Unmarshal(edited.Options, &newOptions) != nil {
+		return true
+	}
+	for _, key := range ownCredentials {
+		if !reflect.DeepEqual(oldOptions[key], newOptions[key]) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *InboundService) fetchUsers(db *gorm.DB, inboundType string, condition string, args []any, inbound map[string]interface{}) ([]json.RawMessage, error) {
