@@ -126,3 +126,30 @@ func TestGetExternalLinkDoesNotFetchThroughItself(t *testing.T) {
 		t.Errorf("provider fetched %d times for one request", n)
 	}
 }
+
+// A cert in plugin_opts is a path sing-box opens when the outbound is created,
+// that is, a file of the host that imports the subscription. Neither a JSON
+// subscription nor a list of links may hand it on.
+func TestExternalSubDropsPluginCert(t *testing.T) {
+	const node = `{"outbounds":[{"type":"shadowsocks","tag":"node","server":"192.0.2.1","server_port":443,"method":"aes-128-gcm","password":"p","plugin":"v2ray-plugin",`
+	for name, tc := range map[string]struct{ body, key string }{
+		"json": {node + `"plugin_opts":"tls;cert=/dev/zero;host=cdn.example;c\\ert=/dev/ptmx"}]}`, "plugin_opts"},
+		// sing-box ignores case when it matches a node's field names
+		"json, key in another case": {node + `"Plugin_Opts":"tls;cert=/dev/zero;host=cdn.example"}]}`, "Plugin_Opts"},
+		"links":                     {"ss://YWVzLTEyOC1nY206cA==@192.0.2.1:443?plugin=v2ray-plugin%3Btls%3Bcert%3D/dev/zero%3Bhost%3Dcdn.example%3Bc%5Cert%3D/dev/ptmx#node", "plugin_opts"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer server.Close()
+			outbounds, err := GetExternalSub(server.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(outbounds) != 1 || outbounds[0]["plugin"] != "v2ray-plugin" || outbounds[0][tc.key] != "tls;host=cdn.example" {
+				t.Fatalf("got %v", outbounds)
+			}
+		})
+	}
+}

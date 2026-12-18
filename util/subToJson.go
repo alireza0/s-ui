@@ -245,6 +245,14 @@ func getExternalSub(url string, forClash bool) ([]map[string]interface{}, error)
 				oType, _ := outboundMap["type"].(string)
 				if slices.Contains(externalNodeTypes, oType) {
 					dropHostOptions(outboundMap)
+					// same rule as for a link, see withoutPluginCert. sing-box
+					// matches a node's field names case-insensitively, so
+					// every spelling of plugin_opts has to be covered
+					for key, value := range outboundMap {
+						if pluginOpts, ok := value.(string); ok && strings.EqualFold(key, "plugin_opts") {
+							outboundMap[key] = withoutPluginCert(pluginOpts)
+						}
+					}
 					result = append(result, outboundMap)
 				}
 			}

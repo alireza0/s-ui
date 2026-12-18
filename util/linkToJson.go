@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -501,17 +502,34 @@ func ss(u *url.URL, i int) (*map[string]interface{}, string, error) {
 			pl_arr = append(pl_arr, "host="+host_header)
 		}
 		ss["plugin"] = "v2ray-plugin"
-		ss["plugin_opts"] = strings.Join(pl_arr, ";")
+		// host is appended verbatim, so a ";" inside it begins a further option
+		ss["plugin_opts"] = withoutPluginCert(strings.Join(pl_arr, ";"))
 	}
 	plugin := query.Get("plugin")
 	if len(plugin) > 0 {
 		pl_arr := strings.Split(plugin, ";")
 		if len(pl_arr) > 0 {
 			ss["plugin"] = pl_arr[0]
-			ss["plugin_opts"] = strings.Join(pl_arr[1:], ";")
+			ss["plugin_opts"] = withoutPluginCert(strings.Join(pl_arr[1:], ";"))
 		}
 	}
 	return &ss, tag, nil
+}
+
+// withoutPluginCert strips the cert option from the plugin_opts of a
+// shadowsocks node. sing-box's v2ray-plugin takes it as the path of a
+// certificate file and reads that file whole, with no size limit, while the
+// outbound is created -- on the machine that loads the node, which is the
+// panel when the node is imported as an outbound. The author of a link or a
+// list has no business picking a file there: "cert=/dev/zero" made the panel
+// run out of memory. A certificate can still travel inline, as certRaw.
+func withoutPluginCert(pluginOpts string) string {
+	options := slices.DeleteFunc(strings.Split(pluginOpts, ";"), func(option string) bool {
+		// backslashes in a key are dropped by sing-box: "c\ert" reads as cert too
+		key, _, _ := strings.Cut(strings.ReplaceAll(option, `\`, ""), "=")
+		return key == "cert"
+	})
+	return strings.Join(options, ";")
 }
 
 func splitMethod(userInfo string) (string, string) {
