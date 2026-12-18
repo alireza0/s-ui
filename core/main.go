@@ -26,6 +26,9 @@ type Core struct {
 	mu        sync.RWMutex
 	isRunning bool
 	instance  *Box
+	// starting is the box of a start under way, and cancelStart ends it.
+	starting    *Box
+	cancelStart context.CancelCauseFunc
 
 	// Carries the protocol registries. Built once in NewCore and never
 	// reassigned, so it needs no lock.
@@ -87,17 +90,33 @@ func (c *Core) Start(sbConfig []byte) error {
 	// makes. NewBox registers its parts there, the optional ones (certificate
 	// store, NTP time, cache file) only when the config enables them; in c.ctx
 	// itself they reached every later box, and a deleted CA was still trusted.
+	//
+	// The start gets a context of its own, for CancelStart. Some of what a
+	// box starts waits on a remote host as long as that host lets it: a
+	// rule-set download has no timeout but this context.
+	ctx, cancel := context.WithCancelCause(service.ExtendContext(c.ctx))
 	instance, err := NewBox(Options{
-		Context: service.ExtendContext(c.ctx),
+		Context: ctx,
 		Options: opt,
 	})
 	if err != nil {
+		cancel(err)
 		return err
 	}
+	c.mu.Lock()
+	c.starting, c.cancelStart = instance, cancel
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		if c.starting == instance {
+			c.starting, c.cancelStart = nil, nil
+		}
+		c.mu.Unlock()
+	}()
 
 	if err = instance.start(); err != nil {
 		_ = instance.Close()
-		return err
+		return startError(ctx, err)
 	}
 
 	c.mu.Lock()
@@ -109,9 +128,42 @@ func (c *Core) Start(sbConfig []byte) error {
 		// The box is visible by now, so it goes the way of a stopped one:
 		// taken back under the lock first, closed afterwards.
 		_ = c.Stop()
-		return err
+		return startError(ctx, err)
 	}
 	return nil
+}
+
+// errStartCancelled is the cause CancelStart gives.
+var errStartCancelled = common.NewError("core start cancelled")
+
+// startError names the cancellation, when there was one, as the reason a
+// start failed.
+func startError(ctx context.Context, err error) error {
+	if cause := context.Cause(ctx); cause != nil {
+		return common.NewErrorf("%v: %v", cause, err)
+	}
+	return err
+}
+
+// CancelStart ends a start that is under way, and does nothing otherwise. A
+// start can wait on a remote host for as long as that host keeps silent, and
+// meanwhile holds the panel's lifecycle lock: a stop, a restart, maintenance
+// and a config save would all wait behind it, and the panel could not even
+// exit. Those cancel it first. The box's connections are closed as well,
+// because not everything started heeds the context: the Clash dashboard
+// download does not.
+func (c *Core) CancelStart() {
+	if c == nil {
+		return
+	}
+	c.mu.RLock()
+	instance, cancel := c.starting, c.cancelStart
+	c.mu.RUnlock()
+	if cancel == nil {
+		return
+	}
+	cancel(errStartCancelled)
+	instance.connection.CloseAll()
 }
 
 // Stop detaches the instance under the lock and closes it outside, since

@@ -297,6 +297,9 @@ func coolingDown() bool {
 // bailing out like StartCore, so an operator action cannot report success with
 // the core left down.
 func (s *ConfigService) RestartCore() error {
+	// A start that is under way may be waiting on a remote host with no end;
+	// the restart replaces it anyway.
+	corePtr.CancelStart()
 	lifecycleMu.Lock()
 	defer lifecycleMu.Unlock()
 
@@ -311,6 +314,10 @@ func (s *ConfigService) RestartCore() error {
 
 func (s *ConfigService) restartCoreWithConfig(config json.RawMessage) error {
 	if !lifecycleMu.TryLock() {
+		// Whatever is starting was given a config older than the one just
+		// saved, and may be stuck on a server this save took out. Cancel it;
+		// the watchdog brings the core up with the stored config.
+		corePtr.CancelStart()
 		return nil
 	}
 	defer lifecycleMu.Unlock()
@@ -346,6 +353,9 @@ func (s *ConfigService) restartCoreWithConfig(config json.RawMessage) error {
 // blocking lock means an in-flight start has finished before we look at
 // IsRunning().
 func (s *ConfigService) SetMaintenance(enabled bool) error {
+	if enabled {
+		corePtr.CancelStart()
+	}
 	lifecycleMu.Lock()
 	defer lifecycleMu.Unlock()
 
@@ -363,7 +373,12 @@ func (s *ConfigService) SetMaintenance(enabled bool) error {
 	return s.startCoreLocked(true)
 }
 
+// StopCore stops the core. A start that is under way is cancelled first, not
+// waited for: the caller is the panel going down or restarting, with its
+// servers closed already, and the start keeps the lock for as long as the
+// remote server it is fetching from leaves it waiting.
 func (s *ConfigService) StopCore() error {
+	corePtr.CancelStart()
 	lifecycleMu.Lock()
 	defer lifecycleMu.Unlock()
 	return s.stopCoreLocked()
