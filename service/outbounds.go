@@ -68,6 +68,12 @@ func (s *OutboundService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 		if err != nil {
 			return err
 		}
+		if act == "new" {
+			// "new" always adds a row. Save below writes to the row of a
+			// non-zero id, so an id that came in with the data (a node of an
+			// imported subscription can carry one) would pick the row itself.
+			outbound.Id = 0
+		}
 		var oldTag string
 		if act == "edit" {
 			err = tx.Model(model.Outbound{}).Select("tag").Where("id = ?", outbound.Id).Find(&oldTag).Error
