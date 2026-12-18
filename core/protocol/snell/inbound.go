@@ -39,13 +39,17 @@ type Inbound struct {
 	// multiService is the same value as service when the inbound is
 	// multi-user, kept typed so users can be updated in place.
 	multiService multiUserService
-	// users is replaced wholesale by UpdateUsers while connections read it.
-	users atomic.Pointer[[]option.SnellUser]
+	// users holds the currently enabled users, each with its position in the
+	// list. UpdateUsers replaces it wholesale while connections read it.
+	users atomic.Pointer[map[option.SnellUser]int]
 }
 
-// multiUserService is implemented by the v5 and v6 multi-user services.
+// multiUserService is implemented by the v5 and v6 multi-user services. They
+// identify an authenticated request by the user itself, not by an index into
+// the list: an index means somebody else as soon as UpdateUsers swaps the list
+// under a request that is still being set up.
 type multiUserService interface {
-	UpdateUsers(users []int, userKeys [][]byte) error
+	UpdateUsers(users []option.SnellUser, userKeys [][]byte) error
 }
 
 func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.SnellInboundOptions) (adapter.Inbound, error) {
@@ -54,17 +58,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		router:  uot.NewRouter(router, logger),
 		logger:  logger,
 	}
-	inbound.users.Store(&options.Users)
-	var userList []int
-	var keyList [][]byte
-	if len(options.Users) > 0 {
-		userList = make([]int, len(options.Users))
-		keyList = make([][]byte, len(options.Users))
-		for index, user := range options.Users {
-			userList[index] = index
-			keyList[index] = []byte(user.UserKey)
-		}
-	}
+	inbound.storeUsers(options.Users)
 	var err error
 	switch options.Version {
 	case 5:
@@ -79,12 +73,12 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 			Handler:  inbound,
 		}
 		if len(options.Users) > 0 {
-			var service *snellv5.MultiService[int]
-			service, err = snellv5.NewMultiService[int](serviceOptions)
+			var service *snellv5.MultiService[option.SnellUser]
+			service, err = snellv5.NewMultiService[option.SnellUser](serviceOptions)
 			if err != nil {
 				return nil, err
 			}
-			err = service.UpdateUsers(userList, keyList)
+			err = service.UpdateUsers(options.Users, userKeys(options.Users))
 			inbound.service = service
 			inbound.multiService = service
 		} else {
@@ -102,12 +96,12 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 			Handler: inbound,
 		}
 		if len(options.Users) > 0 {
-			var service *snellv6.MultiService[int]
-			service, err = snellv6.NewMultiService[int](serviceOptions)
+			var service *snellv6.MultiService[option.SnellUser]
+			service, err = snellv6.NewMultiService[option.SnellUser](serviceOptions)
 			if err != nil {
 				return nil, err
 			}
-			err = service.UpdateUsers(userList, keyList)
+			err = service.UpdateUsers(options.Users, userKeys(options.Users))
 			inbound.service = service
 			inbound.multiService = service
 		} else {
@@ -180,16 +174,21 @@ func (h *Inbound) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, 
 func (h *Inbound) newConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
 	metadata.Inbound = h.Tag()
 	metadata.InboundType = h.Type()
-	if users := *h.users.Load(); len(users) > 0 {
-		userIndex, loaded := auth.UserFromContext[int](ctx)
+	if h.multiService != nil {
+		authUser, loaded := auth.UserFromContext[option.SnellUser](ctx)
 		if !loaded {
 			N.CloseOnHandshakeFailure(conn, onClose, os.ErrInvalid)
 			return
 		}
-		var user string
-		if userIndex < len(users) {
-			user = users[userIndex].Name
+		// Authentication and routing are not one step: the user can have been
+		// dropped from the inbound in between, see newPacketConnection.
+		userIndex, enabled := (*h.users.Load())[authUser]
+		if !enabled {
+			h.logger.ErrorContext(ctx, "[", authUser.Name, "] rejected connection to ", metadata.Destination, ": user removed")
+			N.CloseOnHandshakeFailure(conn, onClose, os.ErrPermission)
+			return
 		}
+		user := authUser.Name
 		if user == "" {
 			user = F.ToString(userIndex)
 		} else {
@@ -207,16 +206,24 @@ func (h *Inbound) newPacketConnection(ctx context.Context, conn N.PacketConn, me
 	metadata.InboundType = h.Type()
 	// The snell client in Surge rejects UDP responses with domain addresses.
 	metadata.UDPDisableDomainUnmapping = true
-	if users := *h.users.Load(); len(users) > 0 {
-		userIndex, loaded := auth.UserFromContext[int](ctx)
+	if h.multiService != nil {
+		authUser, loaded := auth.UserFromContext[option.SnellUser](ctx)
 		if !loaded {
 			N.CloseOnHandshakeFailure(conn, onClose, os.ErrInvalid)
 			return
 		}
-		var user string
-		if userIndex < len(users) {
-			user = users[userIndex].Name
+		// The service authenticates a UDP request on arrival and then waits,
+		// without a deadline, for the first datagram before calling us. The
+		// client chooses when to send it, so the user may be gone from the
+		// inbound by now, and a request that has not been routed yet is not a
+		// session anybody else could cut.
+		userIndex, enabled := (*h.users.Load())[authUser]
+		if !enabled {
+			h.logger.ErrorContext(ctx, "[", authUser.Name, "] rejected packet connection from ", metadata.Source, ": user removed")
+			N.CloseOnHandshakeFailure(conn, onClose, os.ErrPermission)
+			return
 		}
+		user := authUser.Name
 		if user == "" {
 			user = F.ToString(userIndex)
 		} else {

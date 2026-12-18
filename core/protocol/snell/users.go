@@ -2,6 +2,7 @@ package snell
 
 import (
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 )
 
@@ -17,22 +18,32 @@ func (h *Inbound) IsMultiUser() bool {
 // Snell authenticates every request, including the ones that follow on a reused
 // connection, so a removed user is locked out as soon as the service is
 // updated; no session has to be cut beyond the connections already in flight.
+// A request that was authenticated before the update and has not been routed
+// yet is turned away when it gets to routing, see newPacketConnection.
 func (h *Inbound) UpdateUsers(users []option.SnellUser) error {
 	if h.multiService == nil {
 		return E.New("snell: inbound is not multi-user")
 	}
-	userList := make([]int, len(users))
-	keyList := make([][]byte, len(users))
-	for index, user := range users {
-		userList[index] = index
-		keyList[index] = []byte(user.UserKey)
-	}
-	// Store first: the service is what hands out the indexes read from this
-	// list, so it must never point past the list a connection can see.
-	h.users.Store(&users)
-	err := h.multiService.UpdateUsers(userList, keyList)
+	err := h.multiService.UpdateUsers(users, userKeys(users))
 	if err != nil {
 		return err
 	}
+	// Not before the service has accepted the list: when it rejects one it
+	// keeps authenticating the old users, and those still have to be routed.
+	h.storeUsers(users)
 	return nil
+}
+
+func (h *Inbound) storeUsers(users []option.SnellUser) {
+	enabled := make(map[option.SnellUser]int, len(users))
+	for index, user := range users {
+		enabled[user] = index
+	}
+	h.users.Store(&enabled)
+}
+
+func userKeys(users []option.SnellUser) [][]byte {
+	return common.Map(users, func(it option.SnellUser) []byte {
+		return []byte(it.UserKey)
+	})
 }
