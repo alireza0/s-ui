@@ -39,7 +39,7 @@ func NewServer() *Server {
 	}
 }
 
-func (s *Server) initRouter() (*gin.Engine, error) {
+func (s *Server) initRouter() (http.Handler, error) {
 	if config.IsDebug() {
 		gin.SetMode(gin.DebugMode)
 	} else {
@@ -66,12 +66,14 @@ func (s *Server) initRouter() (*gin.Engine, error) {
 		return nil, err
 	}
 
-	if subDomain != "" {
-		engine.Use(middleware.DomainValidator(subDomain))
-	}
-
 	g := engine.Group(subPath)
 	NewSubHandler(g, parseCustomHeaders(customHeadersStr)...)
+
+	if subDomain != "" {
+		// Wrapped around the engine rather than added with engine.Use:
+		// gin answers some requests without running any middleware.
+		return middleware.DomainValidator(subDomain, engine), nil
+	}
 
 	return engine, nil
 }

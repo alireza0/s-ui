@@ -11,8 +11,6 @@ import (
 	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/database/model"
 	"github.com/alireza0/s-ui/service"
-
-	"github.com/gin-gonic/gin"
 )
 
 // The tests in this file pin the subscription side of the anti-probing
@@ -39,7 +37,7 @@ func antiProbingDB(t *testing.T) {
 
 // antiProbingSubEngine builds the subscription server's real router, the
 // same engine sub.Server.Start serves.
-func antiProbingSubEngine(t *testing.T) (*gin.Engine, string) {
+func antiProbingSubEngine(t *testing.T) (http.Handler, string) {
 	t.Helper()
 	engine, err := NewServer().initRouter()
 	if err != nil {
@@ -222,6 +220,30 @@ func TestAntiProbingCustomHeadersOnlyOnSubscriptions(t *testing.T) {
 		}
 		if got := resp.Header().Get("Profile-Title"); got == "custom" {
 			t.Errorf("%s subscription: custom Profile-Title replaced the built-in one", method)
+		}
+	}
+}
+
+// Once a subscription domain is set, a request for any other host must get
+// the same 403 on every path. gin sends its trailing-slash redirect without
+// running any middleware, so "<subPath>x/" used to answer 301 while every
+// other path answered 403, and a scanner that did not know the domain could
+// still tell that it had guessed the subscription path.
+func TestAntiProbingSubDomainTrailingSlash(t *testing.T) {
+	antiProbingDB(t)
+	domain := model.Setting{Key: "subDomain", Value: "sub.example"}
+	if err := database.GetDB().Create(&domain).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	engine, subPath := antiProbingSubEngine(t)
+	for _, path := range []string{subPath + "x", subPath + "x/", "/nope/x/"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Host = "203.0.113.7"
+		w := httptest.NewRecorder()
+		engine.ServeHTTP(w, req)
+		if w.Code != http.StatusForbidden {
+			t.Errorf("GET %s for another host: status %d, want 403", path, w.Code)
 		}
 	}
 }

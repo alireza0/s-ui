@@ -37,7 +37,7 @@ func TestSubResponseIsCompressedBeforeItIsSent(t *testing.T) {
 	engine, _ := antiProbingSubEngine(t)
 
 	plain := strings.Repeat("  - DOMAIN-SUFFIX,example.com,DIRECT\n", 1000)
-	engine.GET("/big", func(c *gin.Context) { c.String(http.StatusOK, plain) })
+	engine.(*gin.Engine).GET("/big", func(c *gin.Context) { c.String(http.StatusOK, plain) })
 
 	req := httptest.NewRequest(http.MethodGet, "/big", nil)
 	req.Header.Set("Accept-Encoding", "gzip")

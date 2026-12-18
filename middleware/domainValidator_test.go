@@ -32,14 +32,39 @@ func TestDomainValidator(t *testing.T) {
 		{"192.0.2.1", "panel.example", http.StatusForbidden},
 	} {
 		engine := gin.New()
-		engine.Use(DomainValidator(tc.domain))
 		engine.GET("/", func(c *gin.Context) { c.Status(http.StatusOK) })
 		req := httptest.NewRequest(http.MethodGet, "/", nil)
 		req.Host = tc.host
 		w := httptest.NewRecorder()
-		engine.ServeHTTP(w, req)
+		DomainValidator(tc.domain, engine).ServeHTTP(w, req)
 		if w.Code != tc.code {
 			t.Errorf("domain %q, Host %q: got %d, want %d", tc.domain, tc.host, w.Code, tc.code)
+		}
+	}
+}
+
+// gin sends its trailing-slash redirect without running any middleware, so
+// a request for another host has to be refused before the router sees it: a
+// 301 where everything else gets 403 tells a scanner that the path exists.
+// The redirect itself stays for the right host.
+func TestDomainValidatorTrailingSlash(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	engine := gin.New()
+	engine.GET("/app/:action", func(c *gin.Context) { c.Status(http.StatusOK) })
+	handler := DomainValidator("panel.example", engine)
+	for _, tc := range []struct {
+		host string
+		code int
+	}{
+		{"203.0.113.7", http.StatusForbidden},
+		{"panel.example", http.StatusMovedPermanently},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/app/x/", nil)
+		req.Host = tc.host
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if w.Code != tc.code {
+			t.Errorf("Host %q: got %d, want %d", tc.host, w.Code, tc.code)
 		}
 	}
 }

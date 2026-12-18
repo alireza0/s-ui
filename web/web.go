@@ -45,7 +45,7 @@ func NewServer() *Server {
 	}
 }
 
-func (s *Server) initRouter() (*gin.Engine, error) {
+func (s *Server) initRouter() (http.Handler, error) {
 	if config.IsDebug() {
 		gin.SetMode(gin.DebugMode)
 	} else {
@@ -85,10 +85,6 @@ func (s *Server) initRouter() (*gin.Engine, error) {
 	webDomain, err := s.settingService.GetWebDomain()
 	if err != nil {
 		return nil, err
-	}
-
-	if webDomain != "" {
-		engine.Use(middleware.DomainValidator(webDomain))
 	}
 
 	secret, err := s.settingService.GetSecret()
@@ -180,6 +176,12 @@ func (s *Server) initRouter() (*gin.Engine, error) {
 		}
 		c.HTML(http.StatusOK, "index.html", gin.H{"BASE_URL": base_url})
 	})
+
+	if webDomain != "" {
+		// Wrapped around the engine rather than added with engine.Use:
+		// gin answers some requests without running any middleware.
+		return middleware.DomainValidator(webDomain, engine), nil
+	}
 
 	return engine, nil
 }
