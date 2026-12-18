@@ -2,7 +2,9 @@ package service
 
 import (
 	"encoding/json"
+	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/alireza0/s-ui/core"
@@ -71,5 +73,83 @@ func TestRefusedOutboundEditKeepsTheRunningOne(t *testing.T) {
 	}
 	if outboundType, final := running(); outboundType != "socks" || final != "exit" {
 		t.Fatalf("after an edit the core runs exit as %q and sends unmatched traffic to %q", outboundType, final)
+	}
+}
+
+// The core turns each server_ports range into one list element per port, so
+// Save has to reject an outbound whose ranges cover more ports than there are,
+// before it is stored and before the core ever sees it.
+func TestOutboundSaveBoundsServerPorts(t *testing.T) {
+	db := clientTestDB(t)
+	prev := corePtr
+	corePtr = core.NewCore()
+	t.Cleanup(func() { corePtr = prev })
+
+	outbounds := OutboundService{}
+	node := func(tag, ports string) json.RawMessage {
+		return json.RawMessage(`{"type":"hysteria2","tag":"` + tag + `","server":"192.0.2.1","server_port":443,"password":"p","server_ports":` + ports + `}`)
+	}
+	list := func(portRange string, n int) string {
+		return `["` + strings.Repeat(portRange+`","`, n-1) + portRange + `"]`
+	}
+	for tag, ports := range map[string]string{
+		"plain":  `["20000:50000","443:443"]`,
+		"all":    `["1:65535"]`,
+		"open":   `[":"]`,
+		"single": `"1:65535"`,
+		"same":   list("443:443", 1000),
+	} {
+		if err := outbounds.Save(db, "new", node(tag, ports)); err != nil {
+			t.Errorf("%s: refused: %v", tag, err)
+		}
+	}
+	for tag, ports := range map[string]string{
+		"wide":    list("1:65535", 16384),
+		"twice":   `[":",":"]`,
+		"overlap": `["1:","1:40000"]`,
+		"entries": list("443:443", 1<<16+1),
+	} {
+		err := outbounds.Save(db, "new", node(tag, ports))
+		if err == nil || !strings.Contains(err.Error(), "server_ports") {
+			t.Errorf("%s: saved, err = %v", tag, err)
+		}
+	}
+	var stored int64
+	if err := db.Model(model.Outbound{}).Where("type = ?", "hysteria2").Count(&stored).Error; err != nil {
+		t.Fatal(err)
+	}
+	if stored != 5 {
+		t.Errorf("%d outbounds stored, want the 5 that are within bounds", stored)
+	}
+
+	// editing an existing outbound goes through the same check
+	var plain model.Outbound
+	if err := db.Where("tag = ?", "plain").First(&plain).Error; err != nil {
+		t.Fatal(err)
+	}
+	edit := json.RawMessage(fmt.Sprintf(`{"id":%d,"type":"hysteria2","tag":"plain","server_ports":[":",":"]}`, plain.Id))
+	if err := outbounds.Save(db, "edit", edit); err == nil {
+		t.Error("edit to two full ranges saved")
+	}
+}
+
+// sing-box reads field names case-insensitively, so a second spelling of the
+// key must not reset the count of the first.
+func TestOutboundSaveBoundsServerPortsInEverySpelling(t *testing.T) {
+	db := clientTestDB(t)
+	prev := corePtr
+	corePtr = core.NewCore()
+	t.Cleanup(func() { corePtr = prev })
+
+	wide := `["` + strings.Repeat(`1:65535","`, 16383) + `1:65535"]`
+	for name, tail := range map[string]string{
+		"null after":  `"Server_Ports":` + wide + `,"server_ports":null`,
+		"empty after": `"SERVER_PORTS":` + wide + `,"server_ports":[]`,
+	} {
+		node := json.RawMessage(`{"type":"hysteria2","tag":"` + strings.ReplaceAll(name, " ", "-") + `","server":"192.0.2.1","server_port":443,"password":"p",` + tail + `}`)
+		err := (&OutboundService{}).Save(db, "new", node)
+		if err == nil || !strings.Contains(err.Error(), "server_ports") {
+			t.Errorf("%s: saved, err = %v", name, err)
+		}
 	}
 }
