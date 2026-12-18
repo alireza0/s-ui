@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/alireza0/s-ui/core"
 	"github.com/alireza0/s-ui/database"
@@ -22,6 +23,33 @@ import (
 
 type InboundService struct {
 	ClientService
+}
+
+var (
+	missedUsersMu sync.Mutex
+	// Ids of the inbounds whose users have changed after the core that runs,
+	// or the core that is coming up, loaded them from the database.
+	missedUsers = map[uint]struct{}{}
+)
+
+func noteMissedUsers(ids []uint) {
+	missedUsersMu.Lock()
+	defer missedUsersMu.Unlock()
+	for _, id := range ids {
+		missedUsers[id] = struct{}{}
+	}
+}
+
+// takeMissedUsers empties the set and hands back the ids that were in it.
+func takeMissedUsers() []uint {
+	missedUsersMu.Lock()
+	defer missedUsersMu.Unlock()
+	ids := make([]uint, 0, len(missedUsers))
+	for id := range missedUsers {
+		ids = append(ids, id)
+	}
+	clear(missedUsers)
+	return ids
 }
 
 func (s *InboundService) Get(ids string) (*[]map[string]interface{}, error) {
@@ -591,9 +619,14 @@ func (s *InboundService) updateInboundsUsers(tx *gorm.DB, ids []uint) ([]func(),
 		inbound.Enable = false
 		logger.Warning("inbound ", inbound.Tag, " has been disabled: no client is assigned to it any more, and with an empty user list it would accept connections it used to refuse")
 	}
+	// Must stay ahead of the instance lookup. A core in the middle of a start
+	// has no instance yet but has loaded its users; startWithUsers replays
+	// what is noted here once the instance is published. In this order the
+	// lookup below finds that instance or the start finds the note.
+	noteMissedUsers(ids)
 	// Held for the whole loop below, which interleaves DB queries with core
 	// calls. Re-reading the instance after each query would let a restart
-	// swap the box mid-loop; a nil here just means the core is down.
+	// swap the box mid-loop; a nil here means the core is down or starting.
 	box := corePtr.GetInstance()
 	if box == nil {
 		return nil, nil

@@ -250,11 +250,12 @@ func (s *ConfigService) startCoreLocked(bypassCooldown bool) error {
 	}
 
 	logger.Info("starting core")
+	takeMissedUsers() // covered by the GetConfig that follows
 	rawConfig, err := s.GetConfig("")
 	if err != nil {
 		return err
 	}
-	if err = corePtr.Start(*rawConfig); err != nil {
+	if err = s.startWithUsers(*rawConfig); err != nil {
 		failMu.Lock()
 		lastStartFailTime = time.Now()
 		failMu.Unlock()
@@ -266,6 +267,21 @@ func (s *ConfigService) startCoreLocked(bypassCooldown bool) error {
 	lastStartFailTime = time.Time{}
 	failMu.Unlock()
 	logger.Info("sing-box started")
+	return nil
+}
+
+// startWithUsers starts the core, then pushes the users of the inbounds that
+// changed between the read of its config and the publication of its instance:
+// those changes found no core to go to. The caller must hold lifecycleMu.
+func (s *ConfigService) startWithUsers(rawConfig []byte) error {
+	if err := corePtr.Start(rawConfig); err != nil {
+		return err
+	}
+	if ids := takeMissedUsers(); len(ids) > 0 {
+		if err := s.InboundService.UpdateInboundsUsers(database.GetDB(), ids); err != nil {
+			logger.Error("unable to update inbound users after start: ", err)
+		}
+	}
 	return nil
 }
 
@@ -311,12 +327,13 @@ func (s *ConfigService) restartCoreWithConfig(config json.RawMessage) error {
 			return err
 		}
 	}
+	takeMissedUsers() // covered by the GetConfig that follows
 	rawConfig, err := s.GetConfig(string(config))
 	if err != nil {
 		logger.Error("restart sing-box err (get config):", err.Error())
 		return err
 	}
-	if err := corePtr.Start(*rawConfig); err != nil {
+	if err := s.startWithUsers(*rawConfig); err != nil {
 		logger.Error("restart sing-box err (start):", err.Error())
 		return err
 	}
@@ -393,6 +410,10 @@ func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initU
 	// A rollback does not reach the core, so when the save does not commit
 	// they have to be set back to the users that are stored.
 	var pushedUsers []uint
+	// The inbounds whose users this save changed, and the core instance that
+	// was there to receive them when the save began (nil if none was).
+	var inboundIds []uint
+	box := corePtr.GetInstance()
 
 	db := database.GetDB()
 	tx := db.Begin()
@@ -413,6 +434,13 @@ func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initU
 			logger.Error("failed to commit config save: ", cErr)
 			s.InboundService.RestoreInboundsUsers(pushedUsers)
 			return
+		}
+		// The push in the transaction reached no core, or one replaced since,
+		// and a core that was starting may have loaded the pre-commit users.
+		if len(inboundIds) > 0 && (box == nil || box != corePtr.GetInstance()) {
+			if uErr := s.InboundService.SyncInboundsUsers(inboundIds); uErr != nil {
+				logger.Error("unable to update inbound users: ", uErr)
+			}
 		}
 		if restartWith != nil {
 			// Detached: a restart takes seconds and this is an HTTP handler.
@@ -435,7 +463,6 @@ func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initU
 
 	switch obj {
 	case "clients":
-		var inboundIds []uint
 		inboundIds, err = s.ClientService.Save(tx, act, data, hostname)
 		if err == nil && len(inboundIds) > 0 {
 			objs = append(objs, "inbounds")

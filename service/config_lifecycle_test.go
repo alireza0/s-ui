@@ -2,6 +2,7 @@ package service
 
 import (
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -126,6 +127,26 @@ func TestStartCoreSkipsWhenBusy(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("StartCore blocked instead of skipping while another sequence held the lock")
+	}
+}
+
+// While the core starts there is no instance for a user update to go to, just
+// as when it is down, yet the start has loaded its users already. The update
+// must leave a note, which the start replays once its instance is published.
+func TestUserUpdateWithoutACoreIsNoted(t *testing.T) {
+	s := lifecycleService(t)
+	takeMissedUsers()
+
+	if err := s.InboundService.UpdateInboundsUsers(database.GetDB(), []uint{7, 3}); err != nil {
+		t.Fatalf("UpdateInboundsUsers: %v", err)
+	}
+	ids := takeMissedUsers()
+	slices.Sort(ids)
+	if !slices.Equal(ids, []uint{3, 7}) {
+		t.Errorf("noted inbounds = %v, want [3 7]", ids)
+	}
+	if ids := takeMissedUsers(); len(ids) != 0 {
+		t.Errorf("notes were not forgotten when taken: %v", ids)
 	}
 }
 
