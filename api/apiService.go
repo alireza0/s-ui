@@ -418,7 +418,7 @@ func (a *ApiService) ResetTraffic(c *gin.Context) {
 		return
 	}
 	if len(inboundIds) > 0 {
-		err = a.InboundService.UpdateInboundsUsers(database.GetDB(), inboundIds)
+		err = a.InboundService.SyncInboundsUsers(inboundIds)
 	}
 	jsonMsg(c, "resetTraffic", err)
 }

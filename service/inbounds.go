@@ -492,12 +492,45 @@ func (s *InboundService) lostLastClient(tx *gorm.DB, inbound *model.Inbound) (bo
 	return assigned == 0, err
 }
 
+// SyncInboundsUsers does the work of UpdateInboundsUsers for callers whose own
+// transaction has already committed: the deplete job, the traffic reset job
+// and the panel's reset button. Inbounds and users are read and pushed to the
+// core while the database write lock is held, like a save. Without the lock a
+// save could delete, disable or edit an inbound halfway through, and the update
+// restored it in the core from the row read earlier; a deleted inbound has lost
+// its clients by then, so an http, socks or mixed one reappeared as an open
+// proxy. Stale sessions are closed only once the lock is free again: one whose
+// peer has stopped reading takes seconds to close, and saves would queue up.
+func (s *InboundService) SyncInboundsUsers(ids []uint) error {
+	var closers []func()
+	err := database.GetDB().Transaction(func(tx *gorm.DB) (err error) {
+		closers, err = s.updateInboundsUsers(tx, ids)
+		return err
+	})
+	for _, closeSessions := range closers {
+		closeSessions()
+	}
+	return err
+}
+
+// UpdateInboundsUsers brings the core's user lists of the inbounds in line with
+// the database. tx must be a transaction; without one, use SyncInboundsUsers.
 func (s *InboundService) UpdateInboundsUsers(tx *gorm.DB, ids []uint) error {
+	closers, err := s.updateInboundsUsers(tx, ids)
+	for _, closeSessions := range closers {
+		closeSessions()
+	}
+	return err
+}
+
+// updateInboundsUsers leaves the sessions it made stale open and hands back
+// their closers, even with an error, to be run after the core is updated.
+func (s *InboundService) updateInboundsUsers(tx *gorm.DB, ids []uint) ([]func(), error) {
 	var inbounds []*model.Inbound
 	// A disabled inbound is not in the core, and re-adding it here would turn it back on
 	err := tx.Model(model.Inbound{}).Preload("Tls").Where("id in ? AND enable = ?", ids, true).Find(&inbounds).Error
 	if err != nil {
-		return err
+		return nil, err
 	}
 	// Deleting or unassigning the last client of an inbound must not turn it
 	// into an open one. Once the client is gone the inbound looks just like one
@@ -507,14 +540,14 @@ func (s *InboundService) UpdateInboundsUsers(tx *gorm.DB, ids []uint) error {
 	for _, inbound := range inbounds {
 		lost, err := s.lostLastClient(tx, inbound)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if !lost {
 			continue
 		}
 		err = tx.Model(model.Inbound{}).Where("id = ?", inbound.Id).Update("enable", false).Error
 		if err != nil {
-			return err
+			return nil, err
 		}
 		inbound.Enable = false
 		logger.Warning("inbound ", inbound.Tag, " has been disabled: no client is assigned to it any more, and with an empty user list it would accept connections it used to refuse")
@@ -524,12 +557,13 @@ func (s *InboundService) UpdateInboundsUsers(tx *gorm.DB, ids []uint) error {
 	// swap the box mid-loop; a nil here just means the core is down.
 	box := corePtr.GetInstance()
 	if box == nil {
-		return nil
+		return nil, nil
 	}
 	// Every inbound is tried even when one fails. The deplete and reset jobs
 	// have already committed the client change and never come back to it, so
 	// stopping here would keep disabled clients on the remaining inbounds.
 	var errs []error
+	var closers []func()
 	for _, inbound := range inbounds {
 		if !inbound.Enable {
 			err = corePtr.RemoveInbound(inbound.Tag)
@@ -538,52 +572,60 @@ func (s *InboundService) UpdateInboundsUsers(tx *gorm.DB, ids []uint) error {
 				continue
 			}
 			// The listener is gone, but connections it already accepted are not
-			box.SessionTracker().CloseByInbound(inbound.Tag)
+			tag := inbound.Tag
+			closers = append(closers, func() { box.SessionTracker().CloseByInbound(tag) })
 			continue
 		}
-		if err := s.updateInboundUsers(tx, box, inbound); err != nil {
+		closeSessions, err := s.updateInboundUsers(tx, box, inbound)
+		if closeSessions != nil {
+			closers = append(closers, closeSessions)
+		}
+		if err != nil {
 			errs = append(errs, common.NewErrorf("inbound %s: %v", inbound.Tag, err))
 		}
 	}
-	return errors.Join(errs...)
+	return closers, errors.Join(errs...)
 }
 
-func (s *InboundService) updateInboundUsers(tx *gorm.DB, box *core.Box, inbound *model.Inbound) error {
+func (s *InboundService) updateInboundUsers(tx *gorm.DB, box *core.Box, inbound *model.Inbound) (func(), error) {
 	inboundConfig, err := inbound.MarshalJSON()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	inboundConfig, err = s.addUsers(tx, inboundConfig, inbound.Id, inbound.Type)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	handled, err := corePtr.UpdateInboundUsers(inboundConfig)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if handled {
 		// Disconnect only users no longer enabled on this inbound
 		keep, err := s.enabledClientNames(tx, inbound.Id)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		closed := box.SessionTracker().CloseByInboundUsers(inbound.Tag, keep)
-		cut := corePtr.CloseInboundUserSessions(inbound.Tag, keep)
-		logger.Debug("updated users of inbound ", inbound.Tag, " in place, closed ", closed, " stale connections and ", cut, " sessions")
-		return nil
+		tag := inbound.Tag
+		return func() {
+			closed := box.SessionTracker().CloseByInboundUsers(tag, keep)
+			cut := corePtr.CloseInboundUserSessions(tag, keep)
+			logger.Debug("updated users of inbound ", tag, " in place, closed ", closed, " stale connections and ", cut, " sessions")
+		}, nil
 	}
 
 	// Fallback: full restart for protocols without in-place user updates
 	err = corePtr.RemoveInbound(inbound.Tag)
 	if err != nil && err != os.ErrInvalid {
-		return err
+		return nil, err
 	}
-	box.SessionTracker().CloseByInbound(inbound.Tag)
+	tag := inbound.Tag
+	closeSessions := func() { box.SessionTracker().CloseByInbound(tag) }
 	if s.missingUsers(inbound.Type, inboundConfig) {
-		return nil
+		return closeSessions, nil
 	}
-	return corePtr.AddInbound(inboundConfig)
+	return closeSessions, corePtr.AddInbound(inboundConfig)
 }
 
 // RestoreInboundsUsers puts the stored users back on the given inbounds. It is
