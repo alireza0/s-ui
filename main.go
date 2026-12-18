@@ -19,14 +19,21 @@ func runApp() {
 		log.Fatal(err)
 	}
 
+	sigCh := make(chan os.Signal, 1)
+	// Catch SIGHUP before Start. Start brings the panel up and only then
+	// waits for the core, and Restart App or a backup restore in the panel
+	// sends SIGHUP. Uncaught it kills the process, a clean exit to systemd.
+	// Caught, it is held in sigCh and restarts the app after Start returns.
+	signal.Notify(sigCh, syscall.SIGHUP)
+
 	err = app.Start()
 	if err != nil {
 		log.Fatal(err)
 	}
 
-	sigCh := make(chan os.Signal, 1)
-	// Trap shutdown signals
-	signal.Notify(sigCh, syscall.SIGHUP, syscall.SIGTERM)
+	// Trap shutdown signals. Not earlier: sigCh has no reader while Start
+	// runs, and a stop request must end the process without waiting for it.
+	signal.Notify(sigCh, syscall.SIGTERM)
 	for {
 		sig := <-sigCh
 
