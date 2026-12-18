@@ -230,3 +230,84 @@ func TestHotOutboundReplace(t *testing.T) {
 		}
 	})
 }
+
+// Starting the core sorts outbounds and endpoints by their dependencies and
+// fails on one that is missing or circular. Adding to a running core must fail
+// the same way: a dial through an outbound whose detour is itself recurses
+// until the process dies, and neither kind lets the core start afterwards.
+func TestHotOutboundDependencyLint(t *testing.T) {
+	c := NewCore()
+	t.Cleanup(func() { _ = c.Stop() })
+	if err := c.Start([]byte(emptyCoreConfig)); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	socks := func(tag string, detour string) []byte {
+		return []byte(`{"type":"socks","tag":"` + tag + `","server":"127.0.0.1","server_port":1,"detour":"` + detour + `"}`)
+	}
+	refused := func(what string, err error, want string) {
+		t.Helper()
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("%s: %v, want %q", what, err, want)
+		}
+	}
+
+	refused("add through itself", c.AddOutbound(socks("loop", "loop")), "circular outbound dependency: loop -> loop")
+	refused("add through a missing outbound", c.AddOutbound(socks("via", "missing")), "dependency[missing] not found for outbound[via]")
+	refused("add a group of itself", c.AddOutbound([]byte(`{"type":"selector","tag":"sel","outbounds":["sel"]}`)), "circular outbound dependency: sel -> sel")
+	for _, tag := range []string{"loop", "via", "sel"} {
+		if _, loaded := c.GetInstance().Outbound().Outbound(tag); loaded {
+			t.Fatalf("the refused outbound %s is in the core", tag)
+		}
+	}
+	if err := c.AddOutbound([]byte(`{"type":"direct","tag":"base"}`)); err != nil {
+		t.Fatalf("add base: %v", err)
+	}
+	if err := c.AddOutbound(socks("via", "base")); err != nil {
+		t.Fatalf("add through an outbound: %v", err)
+	}
+	if err := c.AddOutbound(socks("chain", "via")); err != nil {
+		t.Fatalf("add through a chain: %v", err)
+	}
+}
+
+// Endpoints take part in the same ordering, and an endpoint can be removed
+// while outbounds still dial through it, so putting it back with another
+// detour can close a circle through outbounds the core already holds.
+func TestHotEndpointDependencyLint(t *testing.T) {
+	skipUnstartedEndpointInShort(t)
+	c := NewCore()
+	t.Cleanup(func() { _ = c.Stop() })
+	if err := c.Start([]byte(`{"log":{"level":"error"},"outbounds":[{"type":"direct","tag":"direct"},{"type":"direct","tag":"base"}]}`)); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	socks := func(tag string, detour string) []byte {
+		return []byte(`{"type":"socks","tag":"` + tag + `","server":"127.0.0.1","server_port":1,"detour":"` + detour + `"}`)
+	}
+	wireguard := func(tag string, detour string) []byte {
+		return []byte(`{"type":"wireguard","tag":"` + tag + `","address":["10.0.0.2/32"],` +
+			`"private_key":"8I9OMDoO5jlvbSraQFxIvUAoluHrM8izP+xuBuT9jFg=","peers":[],"detour":"` + detour + `"}`)
+	}
+	refused := func(what string, err error, want string) {
+		t.Helper()
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("%s: %v, want %q", what, err, want)
+		}
+	}
+
+	refused("add through itself", c.AddEndpoint(wireguard("wg", "wg")), "circular outbound dependency: wg -> wg")
+	refused("add through a missing outbound", c.AddEndpoint(wireguard("wg", "missing")), "dependency[missing] not found for outbound[wg]")
+	if err := c.AddEndpoint(wireguard("wg", "base")); err != nil {
+		t.Fatalf("add through an outbound: %v", err)
+	}
+	// Editing an endpoint is a remove followed by an add
+	if err := c.AddOutbound(socks("tunneled", "wg")); err != nil {
+		t.Fatalf("add through an endpoint: %v", err)
+	}
+	if err := c.RemoveEndpoint("wg"); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+	refused("edit into a circle", c.AddEndpoint(wireguard("wg", "tunneled")), "circular outbound dependency: wg -> tunneled -> wg")
+	if err := c.AddEndpoint(wireguard("wg", "base")); err != nil {
+		t.Fatalf("add again: %v", err)
+	}
+}

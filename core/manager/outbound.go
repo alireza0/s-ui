@@ -226,6 +226,56 @@ func (m *OutboundManager) checkDependents(tag string) error {
 	return nil
 }
 
+// lintDependencies applies to an outbound or endpoint added to a running core
+// the two refusals of startOutbounds: a dependency that does not exist, and a
+// chain of dependencies that comes back to the added one. Nothing else orders
+// a late addition, and a node whose detour is itself overflows the stack on
+// its first dial and fails the next start of the core. find resolves a tag
+// among the outbounds and endpoints in the core, where the added one is not yet.
+func lintDependencies(it adapter.Outbound, find func(tag string) (adapter.Outbound, bool)) error {
+	visited := make(map[string]bool)
+	var lintOutbound func(oTree []string, oCurrent adapter.Outbound) error
+	lintOutbound = func(oTree []string, oCurrent adapter.Outbound) error {
+		for _, dependency := range oCurrent.Dependencies() {
+			if dependency == it.Tag() {
+				return E.New("circular outbound dependency: ", strings.Join(oTree, " -> "), " -> ", dependency)
+			}
+			if visited[dependency] {
+				continue
+			}
+			visited[dependency] = true
+			dependencyOutbound, loaded := find(dependency)
+			if !loaded {
+				if oCurrent == it {
+					return E.New("dependency[", dependency, "] not found for outbound[", it.Tag(), "]")
+				}
+				continue
+			}
+			err := lintOutbound(append(oTree, dependency), dependencyOutbound)
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return lintOutbound([]string{it.Tag()}, it)
+}
+
+// checkDependencies runs lintDependencies for an outbound once the manager is
+// started. Until then the config hands the outbounds over in any order and
+// startOutbounds does the ordering. m.access must be held by the caller.
+func (m *OutboundManager) checkDependencies(outbound adapter.Outbound) error {
+	if started, _ := m.scopes.current(); !started {
+		return nil
+	}
+	return lintDependencies(outbound, func(tag string) (adapter.Outbound, bool) {
+		if found, loaded := m.outboundByTag[tag]; loaded {
+			return found, true
+		}
+		return m.endpoint.Get(tag)
+	})
+}
+
 func (m *OutboundManager) Create(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, outboundType string, options any) error {
 	if tag == "" {
 		return os.ErrInvalid
@@ -240,6 +290,12 @@ func (m *OutboundManager) Create(ctx context.Context, router adapter.Router, log
 	if loaded {
 		return E.New("duplicate outbound tag: ", tag)
 	}
+	m.access.RLock()
+	err = m.checkDependencies(outbound)
+	m.access.RUnlock()
+	if err != nil {
+		return err
+	}
 	lifecycle, isLifecycle := outbound.(adapter.Lifecycle)
 	// Started outside the lock: starting looks the dependencies up again.
 	if started, stage := m.scopes.current(); started && isLifecycle {
@@ -252,6 +308,11 @@ func (m *OutboundManager) Create(ctx context.Context, router adapter.Router, log
 	defer m.access.Unlock()
 	if _, loaded = m.outboundByTag[tag]; loaded {
 		err = E.New("duplicate outbound tag: ", tag)
+	} else {
+		// Checked once more now that nothing can remove a dependency.
+		err = m.checkDependencies(outbound)
+	}
+	if err != nil {
 		if isLifecycle {
 			err = E.Append(err, m.scopes.close(lifecycle), func(err error) error {
 				return E.Cause(err, "close ", outboundName(outbound))

@@ -9,6 +9,7 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/log"
 	E "github.com/sagernet/sing/common/exceptions"
+	"github.com/sagernet/sing/service"
 )
 
 var _ adapter.EndpointManager = (*EndpointManager)(nil)
@@ -97,6 +98,14 @@ func (m *EndpointManager) Create(ctx context.Context, router adapter.Router, log
 	}
 	// Started outside the lock: starting may look components up again.
 	if started, stage := m.scopes.current(); started {
+		// Endpoints are ordered by the outbound manager on a start, together
+		// with the outbounds, and it resolves the tags of both.
+		if outbound := service.FromContext[adapter.OutboundManager](ctx); outbound != nil {
+			err = lintDependencies(endpoint, outbound.Outbound)
+			if err != nil {
+				return err
+			}
+		}
 		err = m.scopes.startHot(endpointName(endpoint), endpoint, stage)
 		if err != nil {
 			return err
