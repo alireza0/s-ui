@@ -35,9 +35,9 @@ func (c *AutoHttpsConn) readRequest() bool {
 	buf := make([]byte, 2048)
 	_ = c.Conn.SetReadDeadline(time.Now().Add(firstReadTimeout))
 	n, err := c.Conn.Read(buf)
-	// Cleared unconditionally: past this point the connection belongs to the
-	// TLS handshake, which sets its own deadlines.
-	_ = c.Conn.SetReadDeadline(time.Time{})
+	// The deadline is left in place on purpose. This read is already part of
+	// the TLS handshake, and http.Server removes it once the handshake is done.
+	// Removing it here let a peer send a single byte and then stall forever.
 
 	if n > 0 {
 		c.firstBuf = buf[:n]

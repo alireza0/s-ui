@@ -105,3 +105,41 @@ func TestSilentPeerDoesNotBlockForever(t *testing.T) {
 		t.Fatalf("the read did not give up within %v", firstReadTimeout)
 	}
 }
+
+// The first-read deadline has to hold for the remainder of the TLS handshake
+// as well. It used to be dropped as soon as any bytes had come in, so a peer
+// that began a ClientHello and then went quiet kept its connection for good.
+func TestStalledHandshakeDoesNotBlockForever(t *testing.T) {
+	if testing.Short() {
+		t.Skip("waits on the first-read deadline")
+	}
+	client, server := net.Pipe()
+	defer client.Close()
+	conn := NewAutoHttpsConn(server)
+	defer conn.Close()
+
+	go func() {
+		_, _ = client.Write([]byte{0x16})
+	}()
+
+	errc := make(chan error, 1)
+	go func() {
+		buf := make([]byte, 1)
+		if _, err := conn.Read(buf); err != nil {
+			errc <- err
+			return
+		}
+		// Nothing more arrives after that one byte.
+		_, err := conn.Read(buf)
+		errc <- err
+	}()
+
+	select {
+	case err := <-errc:
+		if ne, ok := err.(net.Error); !ok || !ne.Timeout() {
+			t.Fatalf("the stalled read returned %v, want a timeout", err)
+		}
+	case <-time.After(firstReadTimeout + 10*time.Second):
+		t.Fatalf("the stalled read was still blocked after %v", firstReadTimeout)
+	}
+}
