@@ -14,7 +14,6 @@ import (
 	"github.com/alireza0/s-ui/core/usersession"
 
 	"github.com/sagernet/sing-box/option"
-	sbCommon "github.com/sagernet/sing/common"
 )
 
 func (c *Core) UpdateInboundUsers(config []byte) (bool, error) {
@@ -73,11 +72,7 @@ func (c *Core) UpdateInboundUsers(config []byte) (bool, error) {
 			return false, nil
 		}
 		if in, ok := inb.(*suiShadowsocks.MultiInbound); ok {
-			return true, in.UpdateUsers(sbCommon.Map(options.Users, func(it option.ShadowsocksUser) string {
-				return it.Name
-			}), sbCommon.Map(options.Users, func(it option.ShadowsocksUser) string {
-				return it.Password
-			}))
+			return true, in.SetUsers(options.Users)
 		}
 	}
 	return false, nil

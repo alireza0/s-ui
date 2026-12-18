@@ -57,6 +57,12 @@ type MultiInbound struct {
 	managedAccess sync.Mutex
 	managedKeys   map[string]string
 	managedConns  map[io.Closer]multiUser
+
+	// What the inbound's own configuration says its users are. An SSM API
+	// service replaces the served list with its own; these are what is served
+	// again once that service is gone.
+	usersAccess sync.Mutex
+	users       []option.ShadowsocksUser
 }
 
 // multiUser is what the service hands back on authentication. Carrying the
@@ -122,6 +128,7 @@ func newMultiInbound(ctx context.Context, router adapter.Router, logger log.Cont
 		}
 	}
 	inbound.service = service
+	inbound.users = options.Users
 	inbound.sessions = usersession.NewRegistry()
 	inbound.listener = listener.New(listener.Options{
 		Context:                  ctx,
@@ -209,6 +216,34 @@ func (h *MultiInbound) trackManaged(user multiUser, conn io.Closer) (func(), err
 		delete(h.managedConns, conn)
 		h.managedAccess.Unlock()
 	}, nil
+}
+
+// SetUsers is how the panel changes the clients of a running inbound: the
+// list becomes the inbound's own configuration and is served. An SSM API
+// service goes through UpdateUsers instead, whose list is only served and
+// never remembered, so that it ends with the service.
+func (h *MultiInbound) SetUsers(users []option.ShadowsocksUser) error {
+	h.usersAccess.Lock()
+	defer h.usersAccess.Unlock()
+	h.users = users
+	return h.applyUsers()
+}
+
+// RestoreUsers serves the users of the inbound's own configuration again in
+// place of whatever an SSM API service has written. A managed inbound has none
+// of its own, so it is left serving nobody.
+func (h *MultiInbound) RestoreUsers() error {
+	h.usersAccess.Lock()
+	defer h.usersAccess.Unlock()
+	return h.applyUsers()
+}
+
+func (h *MultiInbound) applyUsers() error {
+	return h.UpdateUsers(common.Map(h.users, func(it option.ShadowsocksUser) string {
+		return it.Name
+	}), common.Map(h.users, func(it option.ShadowsocksUser) string {
+		return it.Password
+	}))
 }
 
 //nolint:staticcheck

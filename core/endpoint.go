@@ -180,5 +180,12 @@ func (c *Core) RemoveService(tag string) error {
 		return err
 	}
 	logger.Info("remove service: ", tag)
-	return box.service.Remove(tag)
+	srv, _ := box.service.Get(tag)
+	err = box.service.Remove(tag)
+	// The users are taken back after the API has been closed: a request it
+	// still accepted would put them on the inbound again.
+	if managed, isSSM := srv.(*ssmAPIService); isSSM {
+		box.releaseSSMServers(managed.servers)
+	}
+	return err
 }

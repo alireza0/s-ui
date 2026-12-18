@@ -54,7 +54,6 @@ import (
 	"github.com/sagernet/sing-box/service/ocm"
 	originca "github.com/sagernet/sing-box/service/origin_ca"
 	"github.com/sagernet/sing-box/service/resolved"
-	"github.com/sagernet/sing-box/service/ssmapi"
 	_ "github.com/sagernet/sing-box/transport/v2rayquic"
 )
 
@@ -158,7 +157,7 @@ func ServiceRegistry() *service.Registry {
 
 	api.RegisterService(registry)
 	resolved.RegisterService(registry)
-	ssmapi.RegisterService(registry)
+	registerSSMAPIService(registry)
 	hysteria2.RegisterRealmService(registry)
 
 	registerDERPService(registry)
