@@ -2,8 +2,10 @@ package shadowsocks
 
 import (
 	"context"
+	"io"
 	"net"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/alireza0/s-ui/core/usersession"
@@ -46,14 +48,25 @@ type MultiInbound struct {
 	service  shadowsocks.MultiService[multiUser]
 	tracker  adapter.SSMTracker
 	sessions *usersession.Registry
+
+	// Used by managed inbounds only: each user's current key, and every open
+	// connection with the login that opened it. UpdateUsers is the only call
+	// an SSM API service makes to change users, so a user it drops has to be
+	// disconnected there; for panel clients the caller does that afterwards.
+	managed       bool
+	managedAccess sync.Mutex
+	managedKeys   map[string]string
+	managedConns  map[io.Closer]multiUser
 }
 
 // multiUser is what the service hands back on authentication. Carrying the
 // name with it keeps a connection tied to the user it authenticated as, even
-// when UpdateUsers swaps the list while the connection is being set up.
+// when UpdateUsers swaps the list while the connection is being set up. The
+// key shows whether a login predates a replacement of that user's key.
 type multiUser struct {
 	index int
 	name  string
+	key   string
 }
 
 func newMultiInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.ShadowsocksInboundOptions) (*MultiInbound, error) {
@@ -62,6 +75,9 @@ func newMultiInbound(ctx context.Context, router adapter.Router, logger log.Cont
 		ctx:     ctx,
 		router:  uot.NewRouter(router, logger),
 		logger:  logger,
+
+		managed:      options.Managed,
+		managedConns: make(map[io.Closer]multiUser),
 	}
 	var err error
 	inbound.router, err = mux.NewRouterWithOptions(inbound.router, logger, common.PtrValueOrDefault(options.Multiplex))
@@ -136,9 +152,63 @@ func (h *MultiInbound) SetTracker(tracker adapter.SSMTracker) {
 }
 
 func (h *MultiInbound) UpdateUsers(users []string, uPSKs []string) error {
-	return h.service.UpdateUsersWithPasswords(common.MapIndexed(users, func(index int, user string) multiUser {
-		return multiUser{index: index, name: user}
+	stale, err := h.updateUsers(users, uPSKs)
+	// Lock released by now: a handler whose connection ends needs it too.
+	for _, conn := range stale {
+		_ = conn.Close()
+	}
+	return err
+}
+
+// updateUsers installs the new user list and, for a managed inbound, returns the
+// open connections whose user is no longer in it or has another key in it.
+func (h *MultiInbound) updateUsers(users []string, uPSKs []string) ([]io.Closer, error) {
+	// One lock over the key table and managedKeys: with a gap between them,
+	// trackManaged would turn away a user logging in with a fresh key.
+	h.managedAccess.Lock()
+	defer h.managedAccess.Unlock()
+	err := h.service.UpdateUsersWithPasswords(common.MapIndexed(users, func(index int, user string) multiUser {
+		return multiUser{index: index, name: user, key: uPSKs[index]}
 	}), uPSKs)
+	if err != nil || !h.managed {
+		return nil, err
+	}
+	h.managedKeys = make(map[string]string, len(users))
+	for index, user := range users {
+		h.managedKeys[user] = uPSKs[index]
+	}
+	var stale []io.Closer
+	for conn, user := range h.managedConns {
+		if !h.managedLogin(user) {
+			stale = append(stale, conn)
+		}
+	}
+	return stale, nil
+}
+
+// managedLogin reports whether the login is still good: the user exists and
+// their key is the one the login was made with. The caller holds managedAccess.
+func (h *MultiInbound) managedLogin(user multiUser) bool {
+	key, found := h.managedKeys[user.name]
+	return found && key == user.key
+}
+
+// trackManaged records a connection just opened on a managed inbound, so that
+// UpdateUsers can close it, and returns the function that drops the record. The
+// login is verified again under the same lock: the service picks the user from
+// the first bytes of a request, and they may be removed before the rest is in.
+func (h *MultiInbound) trackManaged(user multiUser, conn io.Closer) (func(), error) {
+	h.managedAccess.Lock()
+	defer h.managedAccess.Unlock()
+	if !h.managedLogin(user) {
+		return nil, usersession.ErrRemoved
+	}
+	h.managedConns[conn] = user
+	return func() {
+		h.managedAccess.Lock()
+		delete(h.managedConns, conn)
+		h.managedAccess.Unlock()
+	}, nil
 }
 
 //nolint:staticcheck
@@ -192,6 +262,13 @@ func (h *MultiInbound) newConnection(ctx context.Context, conn net.Conn, metadat
 		h.sessions.Bind(user, carrier)
 		defer h.sessions.Untrack(carrier)
 	}
+	if h.managed {
+		untrack, err := h.trackManaged(authUser, conn)
+		if err != nil {
+			return err
+		}
+		defer untrack()
+	}
 	if h.tracker != nil {
 		conn = h.tracker.TrackConnection(conn, metadata)
 	}
@@ -216,6 +293,13 @@ func (h *MultiInbound) newPacketConnection(ctx context.Context, conn N.PacketCon
 	metadata.InboundType = h.Type()
 	//nolint:staticcheck
 	metadata.InboundDetour = h.listener.ListenOptions().Detour
+	if h.managed {
+		untrack, err := h.trackManaged(authUser, conn)
+		if err != nil {
+			return err
+		}
+		defer untrack()
+	}
 	//nolint:staticcheck
 	if h.tracker != nil {
 		conn = h.tracker.TrackPacketConnection(conn, metadata)
