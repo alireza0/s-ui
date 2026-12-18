@@ -3,6 +3,7 @@ package service
 import (
 	"archive/tar"
 	"bufio"
+	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
@@ -189,8 +190,8 @@ func (s *UpdateService) upgradeTo(tag string) error {
 	if err := replaceFile(filepath.Join(stage, "s-ui.sh"), "/usr/bin/s-ui", 0755); err != nil {
 		logger.Warning("update: unable to replace /usr/bin/s-ui:", err)
 	}
-	if err := replaceFile(filepath.Join(stage, systemdUnit), "/etc/systemd/system/"+systemdUnit, 0644); err != nil {
-		logger.Warning("update: unable to replace the systemd unit:", err)
+	if err := refreshUnit(filepath.Join(stage, systemdUnit), "/etc/systemd/system/"+systemdUnit, filepath.Join(filepath.Dir(exe), systemdUnit)); err != nil {
+		logger.Warning("update: the systemd unit was kept as it is:", err)
 	}
 
 	return scheduleRestart(exe)
@@ -315,6 +316,37 @@ func checkBinary(bin, version string) error {
 		return common.NewError("the new binary reports an unexpected version")
 	}
 	return nil
+}
+
+// refreshUnit installs the released unit only where the installed one is
+// still, byte for byte, what a release wrote. Anything else was edited on
+// this server and belongs to the operator: it may carry the SUI_DB_FOLDER the
+// panel runs on, and losing that line would bring the panel back on an empty
+// database beside the binary, open to the default admin. What the last
+// release wrote is known from the copy install.sh leaves beside the binary,
+// which is brought up to date here so the next update has it to compare with.
+func refreshUnit(released, installed, shipped string) error {
+	next, err := os.ReadFile(released)
+	if err != nil {
+		return err
+	}
+	current, err := os.ReadFile(installed)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(current, next) {
+		last, err := os.ReadFile(shipped)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(current, last) {
+			return common.NewError("it differs from the unit of the last release, " + shipped)
+		}
+		if err := replaceFile(released, installed, 0644); err != nil {
+			return err
+		}
+	}
+	return replaceFile(released, shipped, 0644)
 }
 
 // replaceFile swaps src in for dst through a rename beside dst, so a reader

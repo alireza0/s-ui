@@ -95,3 +95,47 @@ func TestReleaseTagPattern(t *testing.T) {
 		}
 	}
 }
+
+// The in-panel update used to overwrite s-ui.service whatever was in it. An
+// operator's Environment=SUI_DB_FOLDER line went with it, and the panel came
+// back on a new database beside the binary that accepts the default admin.
+func TestRefreshUnitKeepsAnEditedUnit(t *testing.T) {
+	const old = "[Service]\nExecStart=/usr/local/s-ui/sui\n"
+	const next = "[Service]\nExecStart=/usr/local/s-ui/sui\nLimitNOFILE=1048576\n"
+	const edited = "[Service]\nEnvironment=SUI_DB_FOLDER=/var/lib/s-ui\nExecStart=/usr/local/s-ui/sui\n"
+	const absent = "\x00"
+	cases := []struct {
+		name                       string
+		installed, shipped         string
+		wantErr                    bool
+		wantInstalled, wantShipped string
+	}{
+		{"untouched", old, old, false, next, next},
+		{"edited", edited, old, true, edited, old},
+		{"already current", next, old, false, next, next},
+		{"no copy of the last release", old, absent, true, old, absent},
+		{"no unit here", absent, old, true, absent, old},
+	}
+	for _, tc := range cases {
+		dir := t.TempDir()
+		released, installed, shipped := filepath.Join(dir, "released"), filepath.Join(dir, "installed"), filepath.Join(dir, "shipped")
+		os.WriteFile(released, []byte(next), 0644)
+		for file, body := range map[string]string{installed: tc.installed, shipped: tc.shipped} {
+			if body != absent {
+				os.WriteFile(file, []byte(body), 0644)
+			}
+		}
+		if err := refreshUnit(released, installed, shipped); (err != nil) != tc.wantErr {
+			t.Errorf("%s: err = %v", tc.name, err)
+		}
+		for file, want := range map[string]string{installed: tc.wantInstalled, shipped: tc.wantShipped} {
+			got, err := os.ReadFile(file)
+			if err != nil {
+				got = []byte(absent)
+			}
+			if string(got) != want {
+				t.Errorf("%s: %s = %q, want %q", tc.name, filepath.Base(file), got, want)
+			}
+		}
+	}
+}
