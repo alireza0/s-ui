@@ -63,3 +63,27 @@ func TestGetExternalSubLimitsOutbounds(t *testing.T) {
 		server.Close()
 	}
 }
+
+// Limiting the body is not enough: a provider may put its bytes into the
+// response header instead, and that answer has to be turned away too.
+func TestExternalLinkRefusesOversizedHeader(t *testing.T) {
+	logger.InitLogger(logging.ERROR) // GetExternalLink logs when it refuses
+	for name, test := range map[string]struct {
+		padding int
+		want    string
+	}{
+		"ordinary":  {4 << 10, "links"},
+		"oversized": {2 * maxExternalHeader, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("X-Padding", strings.Repeat("a", test.padding))
+				_, _ = w.Write([]byte("links"))
+			}))
+			defer server.Close()
+			if got := GetExternalLink(server.URL); got != test.want {
+				t.Fatalf("got %d bytes, want %q", len(got), test.want)
+			}
+		})
+	}
+}

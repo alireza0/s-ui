@@ -34,6 +34,12 @@ const maxExternalBody = 512 << 10 // 512 KiB
 // gigabyte for one refresh of one client's subscription.
 const maxExternalOutbounds = 2000
 
+// maxExternalHeader is the matching cap for the header of each response. By
+// default net/http reads up to 10 MiB of it, stores each line as a map entry
+// and holds every response of a redirect chain until the chain is over, so a
+// provider sending only header names made one fetch cost over a gigabyte.
+const maxExternalHeader = 64 << 10 // 64 KiB
+
 // externalClient verifies certificates. InsecureSkipVerify was set here, which
 // is exactly the wrong trade for this call: the response is turned into client
 // configurations, so anyone able to intercept it chooses the servers every
@@ -48,6 +54,8 @@ var externalClient = &http.Client{
 		// address the operator named for one subscription would then carry
 		// another provider's redirect to the same address.
 		DisableKeepAlives: true,
+		// The header is parsed before Get returns; it can only be bounded here.
+		MaxResponseHeaderBytes: maxExternalHeader,
 	},
 }
 
