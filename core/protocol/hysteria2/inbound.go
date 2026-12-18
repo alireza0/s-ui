@@ -86,7 +86,14 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	if options.Masquerade != nil && options.Masquerade.Type != "" {
 		switch options.Masquerade.Type {
 		case C.Hysterai2MasqueradeTypeFile:
-			masqueradeDirectory := filemanager.BasePath(ctx, os.ExpandEnv(options.Masquerade.FileOptions.Directory))
+			masqueradeDirectory := os.ExpandEnv(options.Masquerade.FileOptions.Directory)
+			if masqueradeDirectory == "" {
+				// http.Dir("") would publish the working directory, where the
+				// database is kept. With no handler every request gets 404.
+				logger.Warn("masquerade directory is empty, serving 404")
+				break
+			}
+			masqueradeDirectory = filemanager.BasePath(ctx, masqueradeDirectory)
 			_, err = filemanager.ReadDir(ctx, masqueradeDirectory)
 			if err != nil && !os.IsNotExist(err) {
 				return nil, E.Cause(err, "read masquerade directory")
