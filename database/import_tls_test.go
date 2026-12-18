@@ -71,8 +71,9 @@ func (uploadFile) Close() error { return nil }
 
 // A backup restored on another server carries that server's certificate
 // paths. Kept as they are, the restart after the import stopped the panel for
-// good (#1374). Pairs this server can load stay; missing files and half-set
-// pairs are cleared and reported, so the panel comes back on HTTP.
+// good (#1374). Pairs this server can load stay; missing files, half-set pairs
+// and paths that do not name a file are cleared and reported, so the panel
+// comes back on HTTP.
 func TestImportClearsCertificatesThisServerCannotLoad(t *testing.T) {
 	logger.InitLogger(logging.ERROR)
 	dir := t.TempDir()
@@ -103,6 +104,14 @@ func TestImportClearsCertificatesThisServerCannotLoad(t *testing.T) {
 			name:        "key that does not match the certificate",
 			web:         [2]string{certPath, certPath},
 			sub:         [2]string{"", ""},
+			wantCleared: []string{"webCertFile", "webKeyFile"},
+		},
+		{
+			// A device has no end to read to: loading this pair ran the
+			// process out of memory before anything could be cleared.
+			name:        "a device instead of a file",
+			web:         [2]string{"/dev/zero", "/dev/zero"},
+			sub:         [2]string{certPath, keyPath},
 			wantCleared: []string{"webCertFile", "webKeyFile"},
 		},
 		{

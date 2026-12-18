@@ -2,7 +2,6 @@ package database
 
 import (
 	"bytes"
-	"crypto/tls"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -17,6 +16,7 @@ import (
 	"github.com/alireza0/s-ui/config"
 	"github.com/alireza0/s-ui/database/model"
 	"github.com/alireza0/s-ui/logger"
+	"github.com/alireza0/s-ui/util"
 	"github.com/alireza0/s-ui/util/common"
 
 	"gorm.io/driver/sqlite"
@@ -330,7 +330,9 @@ func clearUnusableTLS(path string) ([]string, error) {
 			continue
 		}
 		if values[0] != "" && values[1] != "" {
-			_, loadErr := tls.LoadX509KeyPair(values[0], values[1])
+			// Not the loader in crypto/tls: the upload chose these paths, and
+			// that one reads whatever they name until it ends.
+			_, loadErr := util.LoadX509KeyPair(values[0], values[1])
 			if loadErr == nil {
 				continue
 			}

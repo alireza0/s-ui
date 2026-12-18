@@ -2,10 +2,12 @@ package util
 
 import (
 	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/pem"
+	"io"
 	"net"
 	"os"
 	"strings"
@@ -36,11 +38,54 @@ func CertPEMFromTLS(tlsConfig map[string]interface{}) string {
 		}
 	}
 	if path, ok := tlsConfig["certificate_path"].(string); ok && path != "" {
-		if data, err := os.ReadFile(path); err == nil {
+		if data, err := ReadPEMFile(path); err == nil {
 			return string(data)
 		}
 	}
 	return ""
+}
+
+// maxPEMFileSize is the most a certificate or key file may hold. A whole chain
+// together with its key comes to a few kilobytes.
+const maxPEMFileSize = 1 << 20 // 1 MiB
+
+// ReadPEMFile reads a certificate or key file whose path is nothing more than
+// a stored string: an external subscription, an imported database or a TLS
+// template supplies it just as an admin's typing does. os.ReadFile follows
+// such a path to the end of whatever it names, and /dev/zero never ends, so a
+// single subscription refresh or restored backup used to grow the process
+// until it died. The path is checked before it is opened (opening a FIFO
+// blocks): it has to be a regular file, not an empty one (procfs reports its
+// streams that way) and no larger than the cap. The read is capped as well,
+// since the size is only what stat claimed.
+func ReadPEMFile(path string) ([]byte, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Size() == 0 || info.Size() > maxPEMFileSize {
+		return nil, common.NewErrorf("%s is not a certificate or key file", path)
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	return io.ReadAll(io.LimitReader(file, maxPEMFileSize))
+}
+
+// LoadX509KeyPair does what tls.LoadX509KeyPair does, with both files read
+// through ReadPEMFile.
+func LoadX509KeyPair(certFile, keyFile string) (tls.Certificate, error) {
+	certPEM, err := ReadPEMFile(certFile)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	keyPEM, err := ReadPEMFile(keyFile)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	return tls.X509KeyPair(certPEM, keyPEM)
 }
 
 // leafCertDER returns the DER bytes of the first certificate found in pemData,
