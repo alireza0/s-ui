@@ -275,6 +275,11 @@ func (s *Server) Stop() error {
 		err = s.httpServer.Shutdown(shutdownCtx)
 		cancelShutdown()
 		if err != nil {
+			// Shutdown only stops waiting at its deadline; connections with a
+			// request in progress stay open. Close them here, or such a request
+			// keeps running in the old handlers after an in-process restart,
+			// admitted by a session secret and API tokens that may since be gone.
+			_ = s.httpServer.Close()
 			s.cancel()
 			if s.listener != nil {
 				_ = s.listener.Close()
