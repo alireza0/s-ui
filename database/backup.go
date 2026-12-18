@@ -183,6 +183,13 @@ func importDB(file multipart.File) ([]string, error) {
 		restoreFallback(dbPath, fallbackPath)
 		return nil, common.NewErrorf("Error initialising imported db: %v", err)
 	}
+	if _, err = stripImportedHostOptions(db); err != nil {
+		if sqlDB, e := db.DB(); e == nil {
+			_ = sqlDB.Close()
+		}
+		restoreFallback(dbPath, fallbackPath)
+		return nil, common.NewErrorf("Error checking imported db: %v", err)
+	}
 
 	logger.Info("database imported; previous database kept at ", fallbackPath)
 	return cleared, nil
