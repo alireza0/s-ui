@@ -80,3 +80,54 @@ func TestRouteReferencesBlockRemoval(t *testing.T) {
 		}
 	})
 }
+
+// preferred_by is a reference to its endpoint just as outbound is, and one the
+// core resolves a single time at start. It has to be found whether it is
+// written as one tag or as a list, and at any depth of a logical rule.
+func TestRouteReferencesPreferredBy(t *testing.T) {
+	db := clientTestDB(t)
+	settings := SettingService{}
+	err := settings.SetConfig(`{"route":{"final":"last","rules":[
+		{"preferred_by":"one","outbound":"direct"},
+		{"preferred_by":["two","three"],"action":"reject"},
+		{"type":"logical","mode":"and","rules":[
+			{"type":"logical","mode":"or","rules":[{"preferred_by":["four"]}]}
+		],"outbound":"by-tag"}
+	]}}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		tag  string
+		refs string
+		held bool
+	}{
+		{"one", "route.rules[0]", true},
+		{"three", "route.rules[1]", true},
+		{"four", "route.rules[2]", true},
+		{"last", "route.final", true},
+		{"by-tag", "route.rules[2]", false},
+		{"direct", "route.rules[0]", false},
+		{"free", "", false},
+	}
+	for _, tc := range cases {
+		refs, held, err := routeReferences(db, tc.tag)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Join(refs, ", ") != tc.refs || held != tc.held {
+			t.Errorf("%s: got %v held=%v, want [%s] held=%v", tc.tag, refs, held, tc.refs, tc.held)
+		}
+	}
+
+	prev := corePtr
+	corePtr = core.NewCore()
+	t.Cleanup(func() { corePtr = prev })
+	if err := db.Create(&model.Endpoint{Type: "wireguard", Tag: "one", Options: json.RawMessage(`{}`)}).Error; err != nil {
+		t.Fatal(err)
+	}
+	err = (&EndpointService{}).Save(db, "del", json.RawMessage(`"one"`))
+	if err == nil || !strings.Contains(err.Error(), "route.rules[0]") {
+		t.Errorf("an endpoint named by preferred_by was deleted: %v", err)
+	}
+}

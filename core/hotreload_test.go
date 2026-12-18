@@ -311,3 +311,32 @@ func TestHotEndpointDependencyLint(t *testing.T) {
 		t.Fatalf("add again: %v", err)
 	}
 }
+
+// CheckEndpoint turns down an endpoint that AddEndpoint could not build, and
+// whatever it is given, the running core keeps the endpoints it had.
+func TestCheckEndpoint(t *testing.T) {
+	const key = "YAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk="
+	endpoint := func(privateKey string) []byte {
+		return []byte(`{"type":"wireguard","tag":"wg","address":["172.16.0.2/32"],"private_key":"` + privateKey + `",
+			"peers":[{"address":"127.0.0.1","port":2408,"public_key":"` + key + `","allowed_ips":["0.0.0.0/0"]}]}`)
+	}
+	c := NewCore()
+	t.Cleanup(func() { _ = c.Stop() })
+	if err := c.Start([]byte(`{"log":{"level":"error"},"endpoints":[` + string(endpoint(key)) + `]}`)); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	running, _ := c.GetInstance().Endpoint().Get("wg")
+
+	if err := c.CheckEndpoint(endpoint(key)); err != nil {
+		t.Errorf("a valid endpoint was refused: %v", err)
+	}
+	if err := c.CheckEndpoint(endpoint("not-a-key")); err == nil {
+		t.Error("an endpoint with an invalid key passed")
+	}
+	if err := c.CheckEndpoint([]byte(`{"type":"wireguard","tag":"wg","mtu":"x"}`)); err == nil {
+		t.Error("an endpoint with malformed options passed")
+	}
+	if current, _ := c.GetInstance().Endpoint().Get("wg"); current != running || len(c.GetInstance().Endpoint().Endpoints()) != 1 {
+		t.Error("the check changed the endpoints of the running core")
+	}
+}

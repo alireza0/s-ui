@@ -385,8 +385,9 @@ func (s *ConfigService) CheckOutbound(tag string, link string) core.CheckOutboun
 func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initUsers string, loginUser string, hostname string, configBase string) ([]string, error) {
 	var err error
 	var objs []string = []string{obj}
-	// Set when the config object changed. The restart waits for the commit, or
-	// a later rollback leaves the core running a config that was never saved.
+	// Set when the config object changed, or when the edited endpoint is one
+	// the route holds. The restart waits for the commit, or a later rollback
+	// leaves the core running a config that was never saved.
 	var restartWith json.RawMessage
 	// Ids of the inbounds that were given new users inside the transaction.
 	// A rollback does not reach the core, so when the save does not commit
@@ -455,7 +456,19 @@ func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initU
 	case "services":
 		err = s.ServicesService.Save(tx, act, data)
 	case "endpoints":
+		held := false
+		if act == "edit" {
+			held, err = s.EndpointService.heldByRoute(tx, data)
+			if err != nil {
+				return nil, err
+			}
+		}
 		err = s.EndpointService.Save(tx, act, data)
+		if err == nil && held {
+			// The running core was not given this edit. An empty config
+			// means the stored one: the core starts again with that.
+			restartWith = json.RawMessage{}
+		}
 	case "config":
 		if err = s.SettingService.checkConfigBase(tx, configBase); err != nil {
 			return nil, err

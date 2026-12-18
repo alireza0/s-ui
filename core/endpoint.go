@@ -119,6 +119,28 @@ func (c *Core) AddEndpoint(config []byte) error {
 		endpoint_config.Options)
 }
 
+// CheckEndpoint builds the endpoint described by config just as AddEndpoint
+// would, but does not add or start it. It validates an edit that the running
+// core is not given and that takes effect only when the core starts again.
+func (c *Core) CheckEndpoint(config []byte) error {
+	box, err := c.running()
+	if err != nil {
+		return err
+	}
+	var endpoint_config option.Endpoint
+	if err = endpoint_config.UnmarshalJSONContext(box.scope.Context(), config); err != nil {
+		return err
+	}
+
+	return box.endpoint.Check(
+		box.scope.Context(),
+		box.router,
+		box.logFactory.NewLogger("endpoint/"+endpoint_config.Type+"["+endpoint_config.Tag+"]"),
+		endpoint_config.Tag,
+		endpoint_config.Type,
+		endpoint_config.Options)
+}
+
 func (c *Core) RemoveEndpoint(tag string) error {
 	box, err := c.running()
 	if err != nil {
