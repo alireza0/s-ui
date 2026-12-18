@@ -8,8 +8,10 @@ import (
 	"context"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	E "github.com/sagernet/sing/common/exceptions"
 )
@@ -99,7 +101,7 @@ func (s *componentScopes) close(component adapter.Lifecycle) error {
 	if !loaded {
 		return nil
 	}
-	return scope.Close()
+	return s.closeScope(scope)
 }
 
 func (s *componentScopes) closeAll() error {
@@ -111,7 +113,40 @@ func (s *componentScopes) closeAll() error {
 	s.access.Unlock()
 	var err error
 	for _, component := range slices.Backward(order) {
-		err = E.Errors(err, scopes[component].Close())
+		err = E.Errors(err, s.closeScope(scopes[component]))
 	}
 	return err
+}
+
+// closeWait bounds the wait for one component's close. It is the duration
+// after which sing-box itself warns that a close is taking too long.
+var closeWait = C.StopTimeout
+
+// closeScope closes a component's scope, but gives up waiting once closeWait
+// has passed. The close is not cancelled then: it carries on in the background
+// and completes as soon as it is able to.
+//
+// How long a close takes can be up to a remote peer. naive and the HTTP-based
+// transports shut down through http.Server.Close, which closes the listener
+// and then each TLS connection it accepted in turn; a connection whose peer
+// no longer reads can block that for as long as the peer stays connected.
+// close and closeAll are reached from the expiry job, from inside the database
+// transaction of a save and from the stop of the core with lifecycleMu held,
+// and none of those may be left waiting on somebody else's connection.
+func (s *componentScopes) closeScope(scope *adapter.Scope) error {
+	closed := make(chan error, 1)
+	go func() { closed <- scope.Close() }()
+	timer := time.NewTimer(closeWait)
+	defer timer.Stop()
+	select {
+	case err := <-closed:
+		return err
+	case <-timer.C:
+		go func() {
+			if err := <-closed; err != nil {
+				s.logger.Error(err)
+			}
+		}()
+		return nil
+	}
 }
