@@ -157,6 +157,13 @@ func (s *Server) initRouter() (*gin.Engine, error) {
 	// Serve index.html as the entry point
 	// Handle all other routes by serving index.html
 	engine.NoRoute(func(c *gin.Context) {
+		// A request for a file that assets/ does not have lands here too,
+		// and by then its path has already earned it the one-year lifetime.
+		// Nothing answered below is that asset; it all depends on the
+		// session and on the running version. A shared cache that stored
+		// the login redirect under the name of the next release's script
+		// would hand it out instead of the script once the panel is updated.
+		c.Header("Cache-Control", "no-store")
 		if c.Request.URL.Path == strings.TrimSuffix(base_url, "/") {
 			c.Redirect(http.StatusTemporaryRedirect, base_url)
 			return
