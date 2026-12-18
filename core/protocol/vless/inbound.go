@@ -189,10 +189,12 @@ func (h *Inbound) newConnectionEx(ctx context.Context, conn net.Conn, metadata a
 		// are never authenticated again. Cutting a removed user therefore means
 		// closing this connection. RouteConnectionEx below blocks for as long as
 		// the multiplex session lives, so the deferred untrack is not early.
-		source := metadata.Source.String()
-		h.sessions.Track(source, conn)
-		h.sessions.Bind(user, source)
-		defer h.sessions.Untrack(source)
+		// The carrier is registered under a key of its own, because another
+		// carrier of the same client may have the same source address.
+		carrier := h.sessions.NewKey()
+		h.sessions.Track(carrier, conn)
+		h.sessions.Bind(user, carrier)
+		defer h.sessions.Untrack(carrier)
 	}
 	h.logger.InfoContext(ctx, "[", user, "] inbound connection to ", metadata.Destination)
 	h.router.RouteConnectionEx(ctx, conn, metadata, onClose)

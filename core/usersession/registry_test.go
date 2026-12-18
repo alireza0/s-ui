@@ -36,6 +36,31 @@ func TestCloseUsersClosesTrackedSession(t *testing.T) {
 	}
 }
 
+// A client can hold two sessions from one source address. With a key each, the
+// end of one leaves the other within reach of a removal.
+func TestNewKeyKeepsSessionsOfOneAddressApart(t *testing.T) {
+	registry := NewRegistry()
+	first := &fakeConn{}
+	second := &fakeConn{}
+	firstKey := registry.NewKey()
+	registry.Track(firstKey, first)
+	registry.Bind("alice", firstKey)
+	secondKey := registry.NewKey()
+	registry.Track(secondKey, second)
+	registry.Bind("alice", secondKey)
+	registry.Untrack(secondKey)
+
+	if cut := registry.CloseUsers(map[string]struct{}{}); cut != 1 {
+		t.Fatalf("expected 1 session cut, got %d", cut)
+	}
+	if !first.closed {
+		t.Fatal("expected the session that is still open to be closed")
+	}
+	if second.closed {
+		t.Fatal("expected the session that already ended to be left alone")
+	}
+}
+
 // Without a closer the session is muted instead: nothing it opens is routed.
 func TestCloseUsersMutesUntrackedSession(t *testing.T) {
 	registry := NewRegistry()

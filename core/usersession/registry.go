@@ -12,7 +12,9 @@ package usersession
 import (
 	"errors"
 	"io"
+	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing/common"
@@ -80,12 +82,14 @@ type block struct {
 }
 
 // Registry maps a client address to the user it authenticated as. One instance
-// per inbound.
+// per inbound. A session that consists of one connection is filed under a key
+// from NewKey rather than under its address.
 type Registry struct {
 	access  sync.Mutex
 	sources map[string]*entry
 	blocked map[string]*block
 	swept   time.Time
+	keys    atomic.Uint64
 }
 
 func NewRegistry() *Registry {
@@ -93,6 +97,18 @@ func NewRegistry() *Registry {
 		sources: make(map[string]*entry),
 		blocked: make(map[string]*block),
 	}
+}
+
+// NewKey returns a key that this registry has not handed out before, for a
+// session that is one connection (a multiplex carrier, an anytls session) to
+// be passed to Track, Bind and Untrack instead of the client address. An
+// address does not identify such a session: one source port may connect to two
+// addresses of the server, and an HTTP/2 transport runs many sessions over a
+// single connection. Keyed by address, a second session overwrites the closer
+// of the first and removes the shared entry when it ends, so the first is no
+// longer found by CloseUsers and KickUserSessions.
+func (r *Registry) NewKey() string {
+	return "#" + strconv.FormatUint(r.keys.Add(1), 10)
 }
 
 func (r *Registry) load(source string) *entry {
