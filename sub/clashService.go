@@ -99,14 +99,15 @@ func (s *ClashService) GetClash(subId string) (*string, []string, error) {
 		return nil, nil, err
 	}
 
-	extOutbounds, extTags := s.LinkService.GetExternalOutboundsForClash(&client.Links)
-	*outbounds = append(*outbounds, extOutbounds...)
-	*outTags = append(*outTags, extTags...)
-
 	basicConfig, err := s.getClashConfig()
 	if err != nil || len(basicConfig) == 0 {
 		basicConfig = basicClashConfig
 	}
+
+	extOutbounds, extTags := s.LinkService.GetExternalOutboundsForClash(&client.Links)
+	renameTakenTags(extOutbounds, extTags, append(clashTakenNames(basicConfig), *outTags...))
+	*outbounds = append(*outbounds, extOutbounds...)
+	*outTags = append(*outTags, extTags...)
 
 	resultStr, err := s.ConvertToClashMeta(outbounds, basicConfig)
 	if err != nil {
@@ -148,6 +149,26 @@ func restorePinnedCertificates(inbounds []*model.Inbound) {
 			inbound.OutJson = restored
 		}
 	}
+}
+
+// clashTakenNames returns the names that exist in a Clash profile before the
+// nodes are put in: the policies Mihomo has built in, the default groups, and
+// whatever proxies and groups the template defines. Mihomo keeps proxies and
+// groups in a single namespace, so both count.
+func clashTakenNames(basicConfig string) []string {
+	names := []string{"DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE", "GLOBAL", "Proxy", "Auto"}
+	var template map[string]interface{}
+	if err := yaml.Unmarshal([]byte(basicConfig), &template); err != nil {
+		return names
+	}
+	for _, key := range []string{"proxies", "proxy-groups"} {
+		for _, item := range proxyGroupList(template[key]) {
+			if name, ok := item["name"].(string); ok {
+				names = append(names, name)
+			}
+		}
+	}
+	return names
 }
 
 func (s *ClashService) getClashConfig() (string, error) {

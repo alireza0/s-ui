@@ -62,6 +62,8 @@ func (j *JsonService) GetJson(subId string, format string) (*string, []string, e
 	}
 
 	extOutbounds, extTags := j.LinkService.GetExternalOutbounds(&client.Links)
+	// addDefaultOutbounds prepends "proxy", "auto" and "direct" further down.
+	renameTakenTags(extOutbounds, extTags, append([]string{"proxy", "auto", "direct"}, *outTags...))
 	*outbounds = append(*outbounds, extOutbounds...)
 	*outTags = append(*outTags, extTags...)
 
@@ -98,6 +100,22 @@ func uniqueOutboundTag(tag string, taken map[string]bool) string {
 		if !taken[candidate] {
 			return candidate
 		}
+	}
+}
+
+// renameTakenTags gives a numbered suffix to every external outbound whose tag
+// the profile already uses (taken) or an earlier external outbound carries.
+// The external subscription's provider picks those names, and one duplicate
+// is enough for the client to reject the profile, the panel's nodes with it.
+func renameTakenTags(outbounds []map[string]interface{}, tags []string, taken []string) {
+	used := make(map[string]bool, len(taken)+len(tags))
+	for _, tag := range taken {
+		used[tag] = true
+	}
+	for i, tag := range tags {
+		tags[i] = uniqueOutboundTag(tag, used)
+		used[tags[i]] = true
+		outbounds[i]["tag"] = tags[i]
 	}
 }
 
