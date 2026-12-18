@@ -252,6 +252,14 @@ func (j *JsonService) getOutbounds(clientConfig json.RawMessage, inbounds []*mod
 					for key, value := range addrTls {
 						outTls[key] = value
 					}
+					// An address that pins a certificate of its own must not
+					// keep the inbound's: Clash would take its fingerprint from
+					// that one and refuse the address's server.
+					if _, ownPin := addrTls["certificate_public_key_sha256"]; ownPin {
+						if _, ownCert := addrTls["certificate"]; !ownCert {
+							delete(outTls, "certificate")
+						}
+					}
 					newOut["tls"] = outTls
 				}
 				applyDefaultHost(newOut)

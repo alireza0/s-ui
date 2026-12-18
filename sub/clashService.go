@@ -1,9 +1,11 @@
 package sub
 
 import (
+	"encoding/json"
 	"regexp"
 	"strings"
 
+	"github.com/alireza0/s-ui/database/model"
 	"github.com/alireza0/s-ui/logger"
 	"github.com/alireza0/s-ui/service"
 	"github.com/alireza0/s-ui/util"
@@ -90,6 +92,7 @@ func (s *ClashService) GetClash(subId string) (*string, []string, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	restorePinnedCertificates(inDatas)
 
 	outbounds, outTags, err := s.getOutbounds(client.Config, inDatas, nodeRemark(&s.SettingService, client))
 	if err != nil {
@@ -114,6 +117,37 @@ func (s *ClashService) GetClash(subId string) (*string, []string, error) {
 	headers := util.GetHeaders(client, updateInterval)
 
 	return &resultStr, headers, nil
+}
+
+// restorePinnedCertificates puts the server certificate back into the out_json
+// of every pinned inbound. addTls omits it there because sing-box rejects a
+// certificate alongside certificate_public_key_sha256, yet Clash's fingerprint
+// hashes the whole certificate, not its public key, and so needs the
+// certificate -- read from the server half, like prepareTls does for links.
+// Lacking it, a self-signed inbound was served with skip-cert-verify and no
+// pin. Only this request's copies change; nothing is written to the database.
+func restorePinnedCertificates(inbounds []*model.Inbound) {
+	for _, inbound := range inbounds {
+		if inbound.Tls == nil {
+			continue
+		}
+		var outJson, tlsServer map[string]interface{}
+		if json.Unmarshal(inbound.OutJson, &outJson) != nil || json.Unmarshal(inbound.Tls.Server, &tlsServer) != nil {
+			continue
+		}
+		tls, _ := outJson["tls"].(map[string]interface{})
+		if tls["certificate_public_key_sha256"] == nil {
+			continue
+		}
+		certPEM := util.CertPEMFromTLS(tlsServer)
+		if certPEM == "" {
+			continue
+		}
+		tls["certificate"] = certPEM
+		if restored, err := json.Marshal(outJson); err == nil {
+			inbound.OutJson = restored
+		}
+	}
 }
 
 func (s *ClashService) getClashConfig() (string, error) {
