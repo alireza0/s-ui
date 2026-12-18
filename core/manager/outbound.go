@@ -26,9 +26,11 @@ type OutboundManager struct {
 	outboundByTag   map[string]adapter.Outbound
 	defaultOutbound adapter.Outbound
 	// fallback is the direct outbound built when the core starts with no
-	// outbound at all. The configuration does not contain it, and it is listed
-	// only for as long as nothing else is.
-	fallback adapter.Outbound
+	// outbound at all, or when the last one is removed from a running core.
+	// The configuration does not contain it, and it is listed only for as long
+	// as nothing else is. newFallback builds it.
+	fallback    adapter.Outbound
+	newFallback func() (adapter.Outbound, error)
 }
 
 func NewOutboundManager(logger log.ContextLogger, registry adapter.OutboundRegistry, endpoint adapter.EndpointManager, defaultTag string) *OutboundManager {
@@ -51,6 +53,7 @@ func outboundName(outbound adapter.Outbound) string {
 func (m *OutboundManager) Initialize(defaultOutboundFallback func() (adapter.Outbound, error)) error {
 	m.access.Lock()
 	defer m.access.Unlock()
+	m.newFallback = defaultOutboundFallback
 	if m.defaultTag != "" && m.defaultOutbound == nil {
 		defaultEndpoint, loaded := m.endpoint.Get(m.defaultTag)
 		if !loaded {
@@ -190,6 +193,32 @@ func (m *OutboundManager) Default() adapter.Outbound {
 	return m.defaultOutbound
 }
 
+// fallbackOutbound returns the direct outbound that stands in once a running
+// manager has lost its last outbound, building and starting it the first time.
+// The caller holds the write lock; that is safe because a plain direct
+// outbound never asks this manager for anything while it starts.
+func (m *OutboundManager) fallbackOutbound() (adapter.Outbound, error) {
+	if m.fallback != nil {
+		return m.fallback, nil
+	}
+	if m.newFallback == nil {
+		return nil, E.New("no fallback outbound available")
+	}
+	fallback, err := m.newFallback()
+	if err != nil {
+		return nil, E.Cause(err, "create direct outbound for fallback")
+	}
+	lifecycle, isLifecycle := fallback.(adapter.Lifecycle)
+	if started, stage := m.scopes.current(); started && isLifecycle {
+		err = m.scopes.startHot(outboundName(fallback), lifecycle, stage)
+		if err != nil {
+			return nil, err
+		}
+	}
+	m.fallback = fallback
+	return fallback, nil
+}
+
 // Remove refuses an outbound that another one still depends on, since the
 // dependent keeps dialing through it.
 func (m *OutboundManager) Remove(tag string) error {
@@ -207,11 +236,17 @@ func (m *OutboundManager) Remove(tag string) error {
 	m.outbounds = slices.DeleteFunc(slices.Clone(m.outbounds), func(it adapter.Outbound) bool {
 		return it == outbound
 	})
-	if len(m.outbounds) == 0 && m.fallback != nil {
-		// That was the last one. The fallback stands in again, as it does
-		// after a start without outbounds.
-		m.outbounds = append(m.outbounds, m.fallback)
-		m.outboundByTag[m.fallback.Tag()] = m.fallback
+	if len(m.outbounds) == 0 {
+		// That was the last one. The fallback stands in, as it does after a
+		// start without outbounds: the router dereferences Default() without
+		// a check, so there has to be one at all times.
+		fallback, err := m.fallbackOutbound()
+		if err != nil {
+			m.access.Unlock()
+			return err
+		}
+		m.outbounds = append(m.outbounds, fallback)
+		m.outboundByTag[fallback.Tag()] = fallback
 	}
 	if m.defaultOutbound == outbound {
 		if len(m.outbounds) > 0 {

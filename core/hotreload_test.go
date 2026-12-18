@@ -3,6 +3,9 @@ package core
 import (
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"strings"
 	"testing"
@@ -435,4 +438,62 @@ func TestHotOutboundEndpointShareTags(t *testing.T) {
 func hotTestEndpoint(tag string) string {
 	return `{"type":"wireguard","tag":"` + tag + `","address":["10.0.0.2/32"],` +
 		`"private_key":"8I9OMDoO5jlvbSraQFxIvUAoluHrM8izP+xuBuT9jFg=","peers":[]}`
+}
+
+// Removing the only outbound of a running core used to leave no default
+// outbound at all, and the router, which uses the default unchecked, crashed
+// the process on the next connection. The panel reaches that state on every
+// edit, since it removes the outbound and adds it again. A default must remain
+// and carry traffic, and the outbound added next must take the default back.
+func TestHotRemoveLastOutbound(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	t.Cleanup(target.Close)
+
+	c := NewCore()
+	t.Cleanup(func() { _ = c.Stop() })
+	port := freePort(t)
+	only := `{"type":"direct","tag":"only"}`
+	config := fmt.Sprintf(`{"log":{"level":"error"},"inbounds":[{"type":"mixed","tag":"in","listen":"127.0.0.1","listen_port":%d}],"outbounds":[%s]}`, port, only)
+	if err := c.Start([]byte(config)); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	box, err := c.running()
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy, _ := url.Parse(fmt.Sprint("http://127.0.0.1:", port))
+	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxy), DisableKeepAlives: true}}
+	get := func(step string) {
+		t.Helper()
+		resp, err := client.Get(target.URL)
+		if err != nil {
+			t.Fatalf("%s: request through the proxy: %v", step, err)
+		}
+		resp.Body.Close()
+	}
+
+	for i := 0; i < 2; i++ {
+		if tag := box.outbound.Default().Tag(); tag != "only" {
+			t.Fatalf("round %d: default outbound is %q", i, tag)
+		}
+		get(fmt.Sprint("before remove ", i))
+		if err := c.RemoveOutbound("only"); err != nil {
+			t.Fatalf("remove %d: %v", i, err)
+		}
+		if box.outbound.Default() == nil {
+			t.Fatalf("remove %d: no default outbound left", i)
+		}
+		// The fallback stands in as the only outbound, as after a start
+		// without outbounds, and gives way to the next one added.
+		if list := box.outbound.Outbounds(); len(list) != 1 || list[0] != box.outbound.Default() {
+			t.Fatalf("remove %d: want the fallback alone in the list, got %d outbounds", i, len(list))
+		}
+		get(fmt.Sprint("after remove ", i))
+		if err := c.AddOutbound([]byte(only)); err != nil {
+			t.Fatalf("re-add %d: %v", i, err)
+		}
+	}
+	if err := c.Stop(); err != nil {
+		t.Fatalf("stop: %v", err)
+	}
 }
