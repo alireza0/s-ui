@@ -21,7 +21,18 @@ import (
 // used to be read with io.ReadAll straight into memory, so a URL an operator
 // pasted once -- or a host that was later taken over -- could answer with an
 // endless stream and take the panel down with it.
-const maxExternalBody = 8 << 20 // 8 MiB
+//
+// The size follows from what the body expands into, not from the read itself:
+// a single link with alpn=a,a,a,... takes several hundred times its length in
+// memory once it is a Clash config, which came to 3 GiB at the former 8 MiB.
+const maxExternalBody = 512 << 10 // 512 KiB
+
+// maxExternalOutbounds caps how many outbounds a single external subscription
+// may contribute. The body limit cannot do that by itself: 11 bytes make a
+// complete outbound, so 512 KiB holds 47,000 of them, and each costs well over
+// ten kilobytes of memory when rendered into a Clash config -- most of a
+// gigabyte for one refresh of one client's subscription.
+const maxExternalOutbounds = 2000
 
 // externalClient verifies certificates. InsecureSkipVerify was set here, which
 // is exactly the wrong trade for this call: the response is turned into client
@@ -199,6 +210,10 @@ func getExternalSub(url string, forClash bool) ([]map[string]interface{}, error)
 			return nil, err
 		}
 		for _, outbound := range outbounds {
+			if len(result) >= maxExternalOutbounds {
+				logger.Warning("sub: external subscription reached ", maxExternalOutbounds, " outbounds, ignoring the rest: ", url)
+				break
+			}
 			outboundMap, ok := outbound.(map[string]interface{})
 			if ok && len(outboundMap) > 0 {
 				oType, _ := outboundMap["type"].(string)
@@ -220,6 +235,10 @@ func getExternalSub(url string, forClash bool) ([]map[string]interface{}, error)
 		}
 		links := strings.Split(data, "\n")
 		for _, link := range links {
+			if len(result) >= maxExternalOutbounds {
+				logger.Warning("sub: external subscription reached ", maxExternalOutbounds, " outbounds, ignoring the rest: ", url)
+				break
+			}
 			link = strings.TrimSpace(link)
 			if link == "" {
 				continue
