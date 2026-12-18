@@ -208,7 +208,11 @@ func vless(u *url.URL, i int) (*map[string]interface{}, string, error) {
 
 func trojan(u *url.URL, i int) (*map[string]interface{}, string, error) {
 	query, _ := url.ParseQuery(u.RawQuery)
+	// Unlike vless, trojan is defined over TLS: a link that names no security means TLS.
 	security := query.Get("security")
+	if len(security) == 0 {
+		security = "tls"
+	}
 	host, portStr, _ := net.SplitHostPort(u.Host)
 	port := 80
 	if len(portStr) > 0 {
