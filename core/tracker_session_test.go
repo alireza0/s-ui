@@ -3,6 +3,7 @@ package core
 import (
 	"net"
 	"testing"
+	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	M "github.com/sagernet/sing/common/metadata"
@@ -159,5 +160,57 @@ func TestSessionTrackerCloseByUser(t *testing.T) {
 	}
 	if tracker.CloseByUser("alice") != 0 {
 		t.Fatal("expected no sessions left for alice")
+	}
+}
+
+// stuckConn stands for a connection whose Close blocks on a write that the
+// peer never takes, as a TLS connection's can. Only a write deadline frees it.
+type stuckConn struct {
+	net.Conn
+	deadline chan struct{}
+}
+
+func (c *stuckConn) SetWriteDeadline(deadline time.Time) error {
+	select {
+	case c.deadline <- struct{}{}:
+	default:
+	}
+	return c.Conn.SetWriteDeadline(deadline)
+}
+
+func (c *stuckConn) Close() error {
+	<-c.deadline
+	return c.Conn.Close()
+}
+
+// A connection whose close is stuck on its peer delays neither the caller,
+// which holds the panel's database transaction, nor the closing of the other
+// connections, and is itself closed once its write has been abandoned.
+func TestSessionTrackerCloseDoesNotWaitForStuckConn(t *testing.T) {
+	tracker := NewSessionTracker()
+	stuckClient, stuckServer := net.Pipe()
+	defer stuckClient.Close()
+	metadata := adapter.InboundContext{Inbound: "in", User: "alice"}
+	stuck := tracker.RoutedConnection(t.Context(), &stuckConn{Conn: stuckServer, deadline: make(chan struct{}, 1)}, metadata, nil, nil)
+	otherClient, other := trackConn(t, tracker, "in", "alice")
+	defer otherClient.Close()
+
+	closed := make(chan int, 1)
+	go func() {
+		closed <- tracker.CloseByUser("alice")
+	}()
+	select {
+	case count := <-closed:
+		if count != 2 {
+			t.Fatalf("expected 2 closed sessions, got %d", count)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("expected CloseByUser to return while a connection is still closing")
+	}
+	if _, err := other.Read(make([]byte, 1)); err == nil {
+		t.Fatal("expected the other connection to be closed")
+	}
+	if _, err := stuck.Read(make([]byte, 1)); err == nil {
+		t.Fatal("expected the stuck connection to be closed in the end")
 	}
 }

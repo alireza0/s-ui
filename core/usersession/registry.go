@@ -36,6 +36,10 @@ const (
 	// inbounds never Untrack, and every port hop or NAT rebind is a new
 	// source, so without it the map only shrinks on a user change (#1294).
 	sweepInterval = time.Minute
+	// The most that closing sessions may cost the caller. Sessions are closed
+	// during a save, while the panel holds its database transaction, and by
+	// the job that disables depleted clients; neither may wait on a client.
+	closeTimeout = time.Second
 )
 
 // Closer is implemented by the inbounds that own a Registry.
@@ -226,13 +230,57 @@ func (r *Registry) CloseUsers(keep map[string]struct{}) int {
 }
 
 func (r *Registry) runClosers(closers []pending) {
-	for _, p := range closers {
-		if err := p.closer.Close(); errors.Is(err, ErrNotClosed) {
+	CloseAll(common.Map(closers, func(p pending) io.Closer {
+		return p.closer
+	}), func(index int, err error) {
+		if errors.Is(err, ErrNotClosed) {
+			p := closers[index]
 			r.access.Lock()
 			b := p.block
 			r.blocked[p.source] = &b
 			r.access.Unlock()
 		}
+	})
+}
+
+// CloseAll runs the closers concurrently and waits until all are done, but for
+// closeTimeout at most. How long a Close takes can be up to the peer: a TLS
+// connection needs the lock of its write side to send close_notify, and a
+// client that keeps requesting key updates and never reads the answers holds a
+// write blocked under that lock for as long as it wants. Such a connection must
+// delay neither the caller nor the closing of the rest. A closer still busy
+// when the time is up gets an expired write deadline, if it accepts one: the
+// blocked write fails and the close completes in the background. closed, if not
+// nil, receives each closer's result, for a late one after CloseAll returned.
+func CloseAll(closers []io.Closer, closed func(index int, err error)) {
+	if len(closers) == 0 {
+		return
+	}
+	var group sync.WaitGroup
+	for index, closer := range closers {
+		group.Go(func() {
+			if conn, ok := closer.(interface{ SetWriteDeadline(time.Time) error }); ok {
+				unblock := time.AfterFunc(closeTimeout, func() {
+					_ = conn.SetWriteDeadline(time.Now())
+				})
+				defer unblock.Stop()
+			}
+			err := closer.Close()
+			if closed != nil {
+				closed(index, err)
+			}
+		})
+	}
+	done := make(chan struct{})
+	go func() {
+		group.Wait()
+		close(done)
+	}()
+	timeout := time.NewTimer(closeTimeout)
+	defer timeout.Stop()
+	select {
+	case <-done:
+	case <-timeout.C:
 	}
 }
 

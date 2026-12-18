@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/alireza0/s-ui/core/usersession"
 	"github.com/alireza0/s-ui/database/model"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -255,7 +256,8 @@ func (t *SessionTracker) Sessions() []SessionInfo {
 
 // takeSessions removes every session matching the predicate and returns their
 // closers. Closing happens outside the lock: a closer runs leave(), which takes
-// the same lock.
+// the same lock. A closer that is stuck on its peer is not waited for, so a
+// session may still be closing when this returns.
 func (t *SessionTracker) takeSessions(match func(*Session) bool) []io.Closer {
 	t.access.Lock()
 	var closers []io.Closer
@@ -270,9 +272,7 @@ func (t *SessionTracker) takeSessions(match func(*Session) bool) []io.Closer {
 	}
 	t.access.Unlock()
 
-	for _, closer := range closers {
-		_ = closer.Close()
-	}
+	usersession.CloseAll(closers, nil)
 	return closers
 }
 

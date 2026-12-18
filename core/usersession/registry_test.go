@@ -163,6 +163,69 @@ type missingSession struct{}
 
 func (missingSession) Close() error { return ErrNotClosed }
 
+// stuckConn stands for a connection whose Close blocks on a write that the
+// peer never takes, as a TLS connection's can. Only a write deadline frees it.
+type stuckConn struct {
+	deadline chan struct{}
+	closed   chan struct{}
+}
+
+func newStuckConn() *stuckConn {
+	return &stuckConn{deadline: make(chan struct{}, 1), closed: make(chan struct{})}
+}
+
+func (c *stuckConn) SetWriteDeadline(time.Time) error {
+	select {
+	case c.deadline <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+func (c *stuckConn) Close() error {
+	<-c.deadline
+	close(c.closed)
+	return nil
+}
+
+type signalConn chan struct{}
+
+func (c signalConn) Close() error {
+	close(c)
+	return nil
+}
+
+func expectSoon(t *testing.T, done <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-done:
+	case <-time.After(10 * closeTimeout):
+		t.Fatal("expected ", what)
+	}
+}
+
+// A session whose close is stuck on its peer delays neither the caller, which
+// holds the panel's database transaction, nor the closing of the other
+// sessions, and is itself closed once its write has been abandoned.
+func TestCloseUsersDoesNotWaitForStuckSession(t *testing.T) {
+	registry := NewRegistry()
+	alice := newStuckConn()
+	bob := make(signalConn)
+	registry.Track("10.0.0.1:1000", alice)
+	registry.Bind("alice", "10.0.0.1:1000")
+	registry.Track("10.0.0.2:1000", bob)
+	registry.Bind("bob", "10.0.0.2:1000")
+
+	returned := make(chan struct{})
+	go func() {
+		registry.CloseUsers(map[string]struct{}{})
+		close(returned)
+	}()
+	expectSoon(t, returned, "CloseUsers to return while a session is still closing")
+	expectSoon(t, bob, "bob's session to be closed")
+	expectSoon(t, alice.closed, "alice's session to be closed in the end")
+}
+
 // A closer that finds nothing (a QUIC session that has moved to another port)
 // leaves the address muted, as it would be without a closer.
 func TestCloserMissFallsBackToMute(t *testing.T) {
