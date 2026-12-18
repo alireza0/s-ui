@@ -9,6 +9,7 @@ import (
 	"github.com/alireza0/s-ui/service"
 
 	"github.com/gin-contrib/sessions"
+	"github.com/gin-contrib/sessions/cookie"
 	"github.com/gin-gonic/gin"
 )
 
@@ -41,6 +42,32 @@ func BaseSessionOptions(maxAgeMinutes int) sessions.Options {
 		o.MaxAge = maxAgeMinutes * 60
 	}
 	return o
+}
+
+// NewSessionStore creates the cookie store that holds the panel's sessions.
+// web.go and the tests both get theirs here, so there is one configuration.
+//
+// The library keeps a session's lifetime twice. The store's options turn into
+// the Max-Age attribute, which only tells the browser when to forget the
+// cookie. The cookie codecs compare the signed login time of every incoming
+// cookie with the clock, and that is the limit the server applies itself.
+// Options() changes the first only, so the codecs stayed at the library's 30
+// days and a copied session cookie was accepted long after the configured age
+// had passed and the browser had discarded its own.
+//
+// The codecs are left alone when no session age is configured: the browser
+// gets no Max-Age and the server keeps the 30 days as its limit. Passing 0 to
+// a codec would not mean "no age set" but "never expires".
+func NewSessionStore(secret []byte, maxAgeMinutes int) sessions.Store {
+	store := cookie.NewStore(secret)
+	o := BaseSessionOptions(maxAgeMinutes)
+	store.Options(o)
+	if o.MaxAge > 0 {
+		if s, ok := store.(interface{ MaxAge(age int) }); ok {
+			s.MaxAge(o.MaxAge)
+		}
+	}
+	return store
 }
 
 func sessionOptions(c *gin.Context, maxAgeMinutes int) sessions.Options {

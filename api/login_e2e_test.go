@@ -1,15 +1,20 @@
 package api
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/base64"
 	"io"
 	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/middleware"
@@ -17,14 +22,20 @@ import (
 	"net/http/httptest"
 
 	"github.com/gin-contrib/sessions"
-	"github.com/gin-contrib/sessions/cookie"
 	"github.com/gin-gonic/gin"
 )
+
+const testSecret = "test-secret-not-used-anywhere-else"
 
 // loginEngine wires the same pieces web.go does: the cookie session store with
 // the shared options, and the cookie-authenticated api group behind the
 // same-origin check.
 func loginEngine(t *testing.T) *gin.Engine {
+	t.Helper()
+	return loginEngineWithSessionAge(t, 0)
+}
+
+func loginEngineWithSessionAge(t *testing.T, maxAgeMinutes int) *gin.Engine {
 	t.Helper()
 	if err := database.InitDB(filepath.Join(t.TempDir(), "test.db")); err != nil {
 		t.Fatal(err)
@@ -39,9 +50,7 @@ func loginEngine(t *testing.T) *gin.Engine {
 	})
 
 	engine := gin.New()
-	store := cookie.NewStore([]byte("test-secret-not-used-anywhere-else"))
-	store.Options(BaseSessionOptions(0))
-	engine.Use(sessions.Sessions("s-ui", store))
+	engine.Use(sessions.Sessions("s-ui", NewSessionStore([]byte(testSecret), maxAgeMinutes)))
 
 	apiv2 := NewAPIv2Handler(engine.Group("/apiv2"))
 	NewAPIHandler(engine.Group("/api", middleware.SameOrigin()), apiv2)
@@ -131,6 +140,88 @@ func TestLoginIssuesAUsableCookieInBothModes(t *testing.T) {
 			n, _ := resp2.Body.Read(body)
 			if strings.Contains(string(body[:n]), "Invalid login") {
 				t.Errorf("the session did not carry over to the next request: %s", body[:n])
+			}
+		})
+	}
+}
+
+// backdate signs a session cookie again with a login time that lies age in the
+// past. A cookie value is base64("timestamp|payload|mac"), and the mac is an
+// HMAC-SHA256 over "name|timestamp|payload". The shortest lifetime that can be
+// configured is a minute, too long for a test to sit through.
+func backdate(t *testing.T, c *http.Cookie, age time.Duration) *http.Cookie {
+	t.Helper()
+	raw, err := base64.URLEncoding.DecodeString(c.Value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parts := strings.SplitN(string(raw), "|", 3)
+	if len(parts) != 3 {
+		t.Fatalf("unexpected session cookie layout: %q", raw)
+	}
+	signed := strconv.FormatInt(time.Now().Add(-age).Unix(), 10) + "|" + parts[1]
+	mac := hmac.New(sha256.New, []byte(testSecret))
+	mac.Write([]byte(c.Name + "|" + signed))
+	value := append([]byte(signed+"|"), mac.Sum(nil)...)
+	return &http.Cookie{Name: c.Name, Value: base64.URLEncoding.EncodeToString(value)}
+}
+
+// The session age the operator sets must bind the server too, not just be the
+// Max-Age handed to the browser. Whoever holds a copy of the cookie -- out of
+// a proxy log or a backed-up browser profile -- does not lose it when the
+// browser expires its own, and the panel went on accepting that copy for 30
+// days regardless of the setting.
+func TestSessionAgeIsEnforcedByTheServer(t *testing.T) {
+	const day = 24 * time.Hour
+
+	testCases := []struct {
+		name          string
+		maxAgeMinutes int
+		cookieAge     time.Duration
+		want          int
+	}{
+		{"within the configured age", 10, 9 * time.Minute, http.StatusOK},
+		{"past the configured age", 10, 11 * time.Minute, http.StatusUnauthorized},
+		// 50000 minutes come to just short of 35 days.
+		{"within an age above 30 days", 50000, 34 * day, http.StatusOK},
+		{"past an age above 30 days", 50000, 35 * day, http.StatusUnauthorized},
+		// Without a configured age the cookie lives in the browser until it
+		// is closed, and the library's 30 days remain the server's limit.
+		{"no age set, within 30 days", 0, 29 * day, http.StatusOK},
+		{"no age set, past 30 days", 0, 31 * day, http.StatusUnauthorized},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(loginEngineWithSessionAge(t, tc.maxAgeMinutes))
+			defer srv.Close()
+
+			form := url.Values{"user": {"admin"}, "pass": {"admin"}}
+			req, err := http.NewRequest(http.MethodPost, srv.URL+"/api/login", strings.NewReader(form.Encode()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			req.Header.Set("Origin", srv.URL)
+			resp, err := srv.Client().Do(req)
+			if err != nil {
+				t.Fatalf("login request: %v", err)
+			}
+			defer resp.Body.Close()
+
+			replay, err := http.NewRequest(http.MethodGet, srv.URL+"/api/users", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			replay.Header.Set("X-Requested-With", "XMLHttpRequest")
+			replay.AddCookie(backdate(t, findSessionCookie(t, resp), tc.cookieAge))
+			resp2, err := srv.Client().Do(replay)
+			if err != nil {
+				t.Fatalf("replayed request: %v", err)
+			}
+			defer resp2.Body.Close()
+			if resp2.StatusCode != tc.want {
+				t.Errorf("a session cookie %v old got status %d, want %d", tc.cookieAge, resp2.StatusCode, tc.want)
 			}
 		})
 	}

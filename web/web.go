@@ -23,7 +23,6 @@ import (
 
 	"github.com/gin-contrib/gzip"
 	"github.com/gin-contrib/sessions"
-	"github.com/gin-contrib/sessions/cookie"
 	"github.com/gin-gonic/gin"
 )
 
@@ -105,12 +104,11 @@ func (s *Server) initRouter() (*gin.Engine, error) {
 		return nil, err
 	}
 
-	store := cookie.NewStore(secret)
 	// The per-session options set at login only reach the cookie the login
 	// response writes. Without the same lifetime on the store, every later
 	// response rewrote the cookie as a session cookie, so "remember me" lasted
 	// until the browser was closed whatever the operator configured.
-	store.Options(api.BaseSessionOptions(sessionMaxAge))
+	store := api.NewSessionStore(secret, sessionMaxAge)
 	engine.Use(sessions.Sessions("s-ui", store))
 
 	// The panel is an admin surface: nothing may frame it, guess its
