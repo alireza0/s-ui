@@ -317,3 +317,68 @@ func TestSweepKeepsLiveBlock(t *testing.T) {
 		t.Fatal("expected the removed user's address to stay muted after a sweep")
 	}
 }
+
+// quicSession plays the closer a QUIC inbound tracks: nobody untracks it, and
+// the registry asks it whether the session still exists.
+type quicSession struct {
+	fakeConn
+	ended bool
+}
+
+func (s *quicSession) Alive() bool { return !s.ended }
+
+// Opening no connection for idleTimeout does not end a session. While it is
+// up it survives sweeps and changes of other users, and removing its user
+// cuts it.
+func TestIdleSessionIsKeptAndCut(t *testing.T) {
+	registry := NewRegistry()
+	tcp := &fakeConn{}
+	quic := &quicSession{}
+	ended := &quicSession{ended: true}
+	registry.Track("10.0.0.1:1000", tcp)
+	registry.Bind("alice", "10.0.0.1:1000")
+	registry.Track("10.0.0.2:1000", quic)
+	registry.Bind("alice", "10.0.0.2:1000")
+	registry.Track("10.0.0.3:1000", ended)
+	registry.Bind("alice", "10.0.0.3:1000")
+
+	idle := func() {
+		registry.access.Lock()
+		for _, e := range registry.sources {
+			e.lastSeen = time.Now().Add(-2 * idleTimeout)
+		}
+		registry.swept = time.Now().Add(-2 * sweepInterval)
+		registry.access.Unlock()
+	}
+
+	// First a sweep, set off by a new source, then a pass over every source
+	// for a change that removes somebody else.
+	idle()
+	registry.Bind("bob", "10.0.0.4:1000")
+	idle()
+	if cut := registry.CloseUsers(map[string]struct{}{"alice": {}}); cut != 0 {
+		t.Fatalf("expected no session cut, got %d", cut)
+	}
+	registry.access.Lock()
+	_, tcpKept := registry.sources["10.0.0.1:1000"]
+	_, quicKept := registry.sources["10.0.0.2:1000"]
+	_, endedKept := registry.sources["10.0.0.3:1000"]
+	registry.access.Unlock()
+	if !tcpKept || !quicKept {
+		t.Fatal("expected the idle sessions that are still up to be kept")
+	}
+	if endedKept {
+		t.Fatal("expected the idle source with no session left to be forgotten")
+	}
+
+	idle()
+	if cut := registry.CloseUsers(map[string]struct{}{}); cut != 2 {
+		t.Fatalf("expected 2 sessions cut, got %d", cut)
+	}
+	if !tcp.closed || !quic.closed {
+		t.Fatal("expected the removed user's idle sessions to be closed")
+	}
+	if ended.closed {
+		t.Fatal("expected the ended session not to be touched")
+	}
+}

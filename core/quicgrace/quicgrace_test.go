@@ -147,11 +147,22 @@ func TestSessionCloserClosesOneClient(t *testing.T) {
 
 	// The client is bound to an unspecified address; the server sees loopback.
 	source := M.SocksaddrFrom(M.ParseAddr("127.0.0.1"), M.SocksaddrFromNet(client.LocalAddr()).Port).String()
-	if err := sessions.Closer(source).Close(); err != nil {
+	closer := sessions.Closer(source).(usersession.Session)
+	if !closer.Alive() || sessions.Closer("127.0.0.1:1").(usersession.Session).Alive() {
+		t.Fatal("want the client's address reported alive and an unknown one not")
+	}
+	if err := closer.Close(); err != nil {
 		t.Fatalf("closer for the client's address: %v", err)
 	}
 	if err := closedWithin(client, time.Second); !isRemoteClose(err) {
 		t.Fatalf("client got %v, want a remote application close at once", err)
+	}
+	// A closed session leaves Sessions a moment later, and only then may the
+	// registry forget its address.
+	for deadline := time.Now().Add(time.Second); closer.Alive(); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("session still reported alive a second after it was closed")
+		}
 	}
 }
 

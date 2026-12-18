@@ -243,15 +243,22 @@ type sessionCloser struct {
 	source   string
 }
 
-func (c *sessionCloser) Close() error {
+var _ usersession.Session = (*sessionCloser)(nil)
+
+func (c *sessionCloser) find() []*quic.Conn {
 	c.sessions.mu.Lock()
+	defer c.sessions.mu.Unlock()
 	var matched []*quic.Conn
 	for conn := range c.sessions.conns {
 		if M.SocksaddrFromNet(conn.RemoteAddr()).Unwrap().String() == c.source {
 			matched = append(matched, conn)
 		}
 	}
-	c.sessions.mu.Unlock()
+	return matched
+}
+
+func (c *sessionCloser) Close() error {
+	matched := c.find()
 	if len(matched) == 0 {
 		return usersession.ErrNotClosed
 	}
@@ -259,4 +266,12 @@ func (c *sessionCloser) Close() error {
 		_ = conn.CloseWithError(0, "")
 	}
 	return nil
+}
+
+// Alive reports whether a session of the client at source is still connected.
+// A QUIC session ends without the inbound hearing of it, so nothing untracks
+// the source; the registry asks here instead, and keeps the source while the
+// answer is yes, whenever the session last opened a connection.
+func (c *sessionCloser) Alive() bool {
+	return len(c.find()) > 0
 }

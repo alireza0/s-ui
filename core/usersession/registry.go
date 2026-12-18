@@ -23,8 +23,10 @@ import (
 )
 
 const (
-	// A source that has not opened a connection for this long is forgotten;
-	// its session is either gone or idle enough to be re-learned on use.
+	// A source that has not opened a connection for this long is forgotten,
+	// but only if nothing says its session is still up. Keepalives or a single
+	// long transfer keep a session alive without a new connection, and dropping
+	// its source would leave no way to cut it when its user is removed.
 	idleTimeout = 10 * time.Minute
 	// Backstop for blocks: a client whose session is really dead stops being
 	// blocked, so the address is reusable even if the user is never re-added.
@@ -54,6 +56,14 @@ type Closer interface {
 	KickUserSessions(user string) int
 }
 
+// Session is a closer that also knows whether its session still exists. The
+// QUIC inbounds pass one: they never learn that a session ended, so they
+// cannot Untrack, and the registry asks before it drops an idle source.
+type Session interface {
+	io.Closer
+	Alive() bool
+}
+
 // ErrNotClosed is returned by a closer that found nothing to close, such as a
 // QUIC session that has moved to another address. The address is then muted
 // instead, as it would be without a closer.
@@ -71,6 +81,31 @@ type entry struct {
 	user     string
 	lastSeen time.Time
 	closer   io.Closer
+}
+
+// expired reports whether e may be forgotten, which takes both being idle and
+// having no session left. An inbound that tracks a plain closer untracks it
+// when the session ends, so such an entry stands for a live session while it
+// exists. A Session is asked, and an entry without a closer has only the
+// clock.
+func (e *entry) expired(now time.Time) bool {
+	if now.Sub(e.lastSeen) <= idleTimeout {
+		return false
+	}
+	switch closer := e.closer.(type) {
+	case nil:
+		return true
+	case Session:
+		if closer.Alive() {
+			// Restart the clock, so the closer is asked once per idleTimeout
+			// and not by every sweep.
+			e.lastSeen = now
+			return false
+		}
+		return true
+	default:
+		return false
+	}
 }
 
 // block mutes one client address. A removal keeps it muted until the backstop;
@@ -125,12 +160,13 @@ func (r *Registry) load(source string) *entry {
 	return e
 }
 
-// sweep forgets idle sources and expired blocks. A block outlives its source,
-// so a muted session that went quiet is still refused until the block expires.
+// sweep forgets expired blocks and the idle sources that have no session left.
+// A block outlives its source, so a muted session that went quiet is still
+// refused until the block expires.
 func (r *Registry) sweep(now time.Time) {
 	r.swept = now
 	for source, e := range r.sources {
-		if now.Sub(e.lastSeen) > idleTimeout {
+		if e.expired(now) {
 			delete(r.sources, source)
 		}
 	}
@@ -156,7 +192,9 @@ func (r *Registry) Bind(user string, source string) {
 }
 
 // Track stores the session transport, for protocols whose session has a closer
-// of its own. Without one the session can only be muted, not closed.
+// of its own. Without one the session can only be muted, not closed. A tracked
+// source stays until the inbound calls Untrack, which it must do when the
+// session ends; an inbound that cannot know passes a Session, which is asked.
 func (r *Registry) Track(source string, closer io.Closer) {
 	if source == "" {
 		return
@@ -211,7 +249,7 @@ func (r *Registry) CloseUsers(keep map[string]struct{}) int {
 	var closers []pending
 	cut := 0
 	for source, e := range r.sources {
-		if now.Sub(e.lastSeen) > idleTimeout {
+		if e.expired(now) {
 			delete(r.sources, source)
 			delete(r.blocked, source)
 			continue
