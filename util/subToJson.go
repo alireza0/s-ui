@@ -1,12 +1,16 @@
 package util
 
 import (
+	"context"
 	"crypto/tls"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/alireza0/s-ui/logger"
@@ -27,11 +31,83 @@ var externalClient = &http.Client{
 	Timeout: 10 * time.Second,
 	Transport: &http.Transport{
 		TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12},
+		DialContext:     dialExternal,
+		// An idle connection is handed out again without dialling, so
+		// dialExternal never sees that request: a connection to an inside
+		// address the operator named for one subscription would then carry
+		// another provider's redirect to the same address.
+		DisableKeepAlives: true,
 	},
 }
 
+// operatorAddress is the context key under which getExternal stores the
+// host:port of a URL whose host is the destination itself, not a name for it.
+type operatorAddress struct{}
+
+// dialExternal connects to public addresses only. The operator picks the URL
+// of an external subscription, but its redirects and DNS records belong to the
+// provider, and the response is passed on to anyone who requests the
+// subscription -- without this a provider could make the panel fetch services
+// on loopback or the LAN and hand them to a subscriber. The address checked is
+// the one the socket is about to connect to, after resolution, however the
+// host was written. The single exception is the host:port that the operator
+// typed into the URL as such.
+func dialExternal(ctx context.Context, network, address string) (net.Conn, error) {
+	dialer := &net.Dialer{}
+	if ctx.Value(operatorAddress{}) != address {
+		dialer.Control = func(_, resolved string, _ syscall.RawConn) error {
+			addrPort, err := netip.ParseAddrPort(resolved)
+			if err != nil {
+				return err
+			}
+			if !isPublicAddr(addrPort.Addr()) {
+				return common.NewErrorf("non-public address %s refused: only an address written into the subscription URL itself may be one", resolved)
+			}
+			return nil
+		}
+	}
+	return dialer.DialContext(ctx, network, address)
+}
+
+// 100.64.0.0/10 (RFC 6598) is an inside range that net/netip has no predicate
+// for: carrier-grade NAT, overlay networks and the metadata service of some
+// clouds use it.
+var sharedAddressSpace = netip.MustParsePrefix("100.64.0.0/10")
+
+// isPublicAddr reports whether addr lies outside the loopback, private,
+// link-local (where cloud metadata is served), shared, multicast and
+// unspecified ranges. An IPv4-mapped IPv6 address counts as its IPv4 address.
+func isPublicAddr(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	return addr.IsGlobalUnicast() && !addr.IsPrivate() && !sharedAddressSpace.Contains(addr)
+}
+
+// getExternal requests url. When its host is an IP address or localhost, the
+// operator has chosen the destination directly, and that one may be an inside
+// address -- exactly this host and port, not whatever it redirects to. A DNS
+// name gets no such allowance: what it resolves to is decided by whoever
+// controls its zone.
+func getExternal(url string) (*http.Response, error) {
+	request, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	host, port := request.URL.Hostname(), request.URL.Port()
+	if port == "" {
+		port = "443"
+		if request.URL.Scheme == "http" {
+			port = "80"
+		}
+	}
+	if _, err := netip.ParseAddr(host); err == nil || strings.EqualFold(host, "localhost") {
+		ctx := context.WithValue(request.Context(), operatorAddress{}, net.JoinHostPort(host, port))
+		request = request.WithContext(ctx)
+	}
+	return externalClient.Do(request)
+}
+
 func GetExternalLink(url string) string {
-	response, err := externalClient.Get(url)
+	response, err := getExternal(url)
 	if err != nil {
 		logger.Warning("sub: Error making HTTP request:", err)
 		return ""
