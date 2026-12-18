@@ -263,7 +263,7 @@ func TestOnlyUserConnectionsAreEntered(t *testing.T) {
 	for _, metadata := range []adapter.InboundContext{
 		{Inbound: "in"},
 	} {
-		if _, conn := tracker.enterConnection(t.Context(), server, metadata); conn != server {
+		if _, conn, _ := tracker.enterConnection(t.Context(), server, metadata); conn != server {
 			t.Fatalf("connection was entered: %+v", metadata)
 		}
 	}
@@ -271,7 +271,7 @@ func TestOnlyUserConnectionsAreEntered(t *testing.T) {
 		t.Fatalf("expected no sessions, got %+v", sessions)
 	}
 
-	_, conn := tracker.enterConnection(t.Context(), server, adapter.InboundContext{Inbound: "next", User: "alice"})
+	_, conn, _ := tracker.enterConnection(t.Context(), server, adapter.InboundContext{Inbound: "next", User: "alice"})
 	if sessions := tracker.Sessions(); len(sessions) != 1 || sessions[0].Inbound != "next" {
 		t.Fatalf("expected the session of the second inbound, got %+v", sessions)
 	}

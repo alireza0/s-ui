@@ -81,6 +81,10 @@ type SessionTracker struct {
 	// and then those connections are left alone; CloseByInbound ends them
 	// together with the sessions.
 	retired map[string][]*usersession.Accepted
+	// inboundUsers holds, by tag, the users each inbound lets in now. An
+	// inbound that was removed keeps an empty entry, so what it still holds
+	// is turned away until a replacement brings its own users.
+	inboundUsers map[string]map[string]struct{}
 }
 
 func NewSessionTracker() *SessionTracker {
@@ -90,6 +94,8 @@ func NewSessionTracker() *SessionTracker {
 		users:     make(map[string]Counter),
 		sessions:  make(map[uint64]*Session),
 		retired:   make(map[string][]*usersession.Accepted),
+
+		inboundUsers: make(map[string]map[string]struct{}),
 	}
 }
 
@@ -202,14 +208,20 @@ func (t *SessionTracker) newSession(metadata adapter.InboundContext, matchedRule
 
 // enter makes a session visible and closable in one locked step. Were it in
 // the map before its closer is set, takeSessions could remove it without
-// closing it, and nothing that closes sessions later would find it again.
-func (t *SessionTracker) enter(session *Session, closer io.Closer) {
+// closing it, and nothing that closes sessions later would find it again. It
+// returns false, entering nothing, for a user the inbound no longer lets in;
+// the same lock orders that answer against the sweep of a user removal.
+func (t *SessionTracker) enter(session *Session, closer io.Closer) bool {
 	t.access.Lock()
 	defer t.access.Unlock()
+	if !t.letInLocked(session) {
+		return false
+	}
 	t.nextID++
 	session.ID = t.nextID
 	session.closer = closer
 	t.sessions[session.ID] = session
+	return true
 }
 
 func (t *SessionTracker) leave(session *Session) {
@@ -264,7 +276,10 @@ func (t *SessionTracker) RoutedConnection(ctx context.Context, conn net.Conn, me
 		tracker:      t,
 		session:      session,
 	}
-	t.enter(session, tracked)
+	if !t.enter(session, tracked) {
+		// A tracker cannot refuse a connection, only end it.
+		tracked.Close()
+	}
 	return tracked
 }
 
@@ -280,7 +295,9 @@ func (t *SessionTracker) RoutedPacketConnection(ctx context.Context, conn N.Pack
 		tracker:    t,
 		session:    session,
 	}
-	t.enter(session, tracked)
+	if !t.enter(session, tracked) {
+		tracked.Close()
+	}
 	return tracked
 }
 

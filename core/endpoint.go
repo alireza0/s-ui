@@ -24,13 +24,21 @@ func (c *Core) AddInbound(config []byte) error {
 		return err
 	}
 
-	return box.inbound.Create(
+	err = box.inbound.Create(
 		box.scope.Context(),
 		box.inboundRouter,
 		box.logFactory.NewLogger("inbound/"+inbound_config.Type+"["+inbound_config.Tag+"]"),
 		inbound_config.Tag,
 		inbound_config.Type,
 		inbound_config.Options)
+	if err != nil {
+		return err
+	}
+	// Only once it was created: a refused duplicate leaves the users of the
+	// inbound that holds the tag alone.
+	names, listed := inboundUserNames(inbound_config.Options)
+	box.sessionTracker.setInboundUsers(inbound_config.Tag, names, listed)
+	return nil
 }
 
 func (c *Core) RemoveInbound(tag string) error {
@@ -47,6 +55,9 @@ func (c *Core) RemoveInbound(tag string) error {
 		holder.AcceptedConns().Retire()
 	}
 	err = box.inbound.Remove(tag)
+	// An empty list rather than none: what the removed inbound still holds is
+	// turned away until a replacement brings users of its own.
+	box.sessionTracker.setInboundUsers(tag, map[string]struct{}{}, true)
 	if found && holds {
 		box.sessionTracker.retire(tag, holder.AcceptedConns())
 	}

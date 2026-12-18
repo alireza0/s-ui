@@ -13,6 +13,7 @@ import (
 
 	"github.com/alireza0/s-ui/core/usersession"
 
+	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/option"
 )
 
@@ -29,6 +30,19 @@ func (c *Core) UpdateInboundUsers(config []byte) (bool, error) {
 	if !found {
 		return false, nil
 	}
+	// The new users are recorded ahead of the swap. A removed user's
+	// connection that arrives in between authenticated with a credential that
+	// is still valid, and is turned away all the same.
+	names, listed := inboundUserNames(inboundConfig.Options)
+	previous, hadPrevious := box.sessionTracker.setInboundUsers(inboundConfig.Tag, names, listed)
+	handled, err := updateInboundUsers(box, inb, &inboundConfig)
+	if !handled || err != nil {
+		box.sessionTracker.setInboundUsers(inboundConfig.Tag, previous, hadPrevious)
+	}
+	return handled, err
+}
+
+func updateInboundUsers(box *Box, inb adapter.Inbound, inboundConfig *option.Inbound) (bool, error) {
 	// The inbound itself cuts the sessions that were opened with a credential
 	// this update replaced, and names their users. The connections those
 	// users have open through the router rest on the same credential and can

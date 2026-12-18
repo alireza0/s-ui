@@ -327,6 +327,9 @@ func NewBox(options Options) (*Box, error) {
 		if err != nil {
 			return nil, E.Cause(err, "initialize inbound[", i, "]")
 		}
+		if names, listed := inboundUserNames(inboundOptions.Options); listed {
+			sessionTracker.setInboundUsers(tag, names, true)
+		}
 	}
 	for i, serviceOptions := range options.Services {
 		var tag string

@@ -5,6 +5,8 @@ import (
 	"net"
 	"sync/atomic"
 
+	"github.com/alireza0/s-ui/core/usersession"
+
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing/common/bufio"
 	N "github.com/sagernet/sing/common/network"
@@ -26,22 +28,38 @@ type sessionRouter struct {
 type enteredSessionKey struct{}
 
 func (r *sessionRouter) RouteConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext) error {
-	ctx, conn = r.tracker.enterConnection(ctx, conn, metadata)
+	ctx, conn, letIn := r.tracker.enterConnection(ctx, conn, metadata)
+	if !letIn {
+		conn.Close()
+		return usersession.ErrRemoved
+	}
 	return r.Router.RouteConnection(ctx, conn, metadata)
 }
 
 func (r *sessionRouter) RoutePacketConnection(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext) error {
-	ctx, conn = r.tracker.enterPacketConnection(ctx, conn, metadata)
+	ctx, conn, letIn := r.tracker.enterPacketConnection(ctx, conn, metadata)
+	if !letIn {
+		conn.Close()
+		return usersession.ErrRemoved
+	}
 	return r.Router.RoutePacketConnection(ctx, conn, metadata)
 }
 
 func (r *sessionRouter) RouteConnectionEx(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
-	ctx, conn = r.tracker.enterConnection(ctx, conn, metadata)
+	ctx, conn, letIn := r.tracker.enterConnection(ctx, conn, metadata)
+	if !letIn {
+		usersession.Reject(conn, onClose)
+		return
+	}
 	r.Router.RouteConnectionEx(ctx, conn, metadata, onClose)
 }
 
 func (r *sessionRouter) RoutePacketConnectionEx(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
-	ctx, conn = r.tracker.enterPacketConnection(ctx, conn, metadata)
+	ctx, conn, letIn := r.tracker.enterPacketConnection(ctx, conn, metadata)
+	if !letIn {
+		usersession.Reject(conn, onClose)
+		return
+	}
 	r.Router.RoutePacketConnectionEx(ctx, conn, metadata, onClose)
 }
 
@@ -76,9 +94,11 @@ func withoutUserCounter(ctx context.Context, user string, readCounter, writeCoun
 	return readCounter, writeCounter
 }
 
-func (t *SessionTracker) enterConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext) (context.Context, net.Conn) {
+// enterConnection returns letIn false, having entered nothing, for a user the
+// inbound no longer lets in. The connection is then the caller's to refuse.
+func (t *SessionTracker) enterConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext) (context.Context, net.Conn, bool) {
 	if !entersBeforeRouting(metadata) {
-		return ctx, conn
+		return ctx, conn, true
 	}
 	session, readCounter, writeCounter := t.newSession(metadata, nil, nil, N.NetworkTCP)
 	readCounter, writeCounter = withoutUserCounter(ctx, metadata.User, readCounter, writeCounter)
@@ -87,13 +107,15 @@ func (t *SessionTracker) enterConnection(ctx context.Context, conn net.Conn, met
 		tracker:      t,
 		session:      session,
 	}
-	t.enter(session, tracked)
-	return context.WithValue(ctx, enteredSessionKey{}, tracked), tracked
+	if !t.enter(session, tracked) {
+		return ctx, conn, false
+	}
+	return context.WithValue(ctx, enteredSessionKey{}, tracked), tracked, true
 }
 
-func (t *SessionTracker) enterPacketConnection(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext) (context.Context, N.PacketConn) {
+func (t *SessionTracker) enterPacketConnection(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext) (context.Context, N.PacketConn, bool) {
 	if !entersBeforeRouting(metadata) {
-		return ctx, conn
+		return ctx, conn, true
 	}
 	session, readCounter, writeCounter := t.newSession(metadata, nil, nil, N.NetworkUDP)
 	readCounter, writeCounter = withoutUserCounter(ctx, metadata.User, readCounter, writeCounter)
@@ -103,6 +125,8 @@ func (t *SessionTracker) enterPacketConnection(ctx context.Context, conn N.Packe
 		session:    session,
 	}
 	tracked.unrouted.Store(true)
-	t.enter(session, tracked)
-	return context.WithValue(ctx, enteredSessionKey{}, tracked), tracked
+	if !t.enter(session, tracked) {
+		return ctx, conn, false
+	}
+	return context.WithValue(ctx, enteredSessionKey{}, tracked), tracked, true
 }
