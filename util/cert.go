@@ -43,7 +43,9 @@ func CertPEMFromTLS(tlsConfig map[string]interface{}) string {
 	return ""
 }
 
-func parseLeafCert(pemData string) *x509.Certificate {
+// leafCertDER returns the DER bytes of the first certificate found in pemData,
+// exactly as encoded and without parsing them.
+func leafCertDER(pemData string) []byte {
 	rest := []byte(pemData)
 	for {
 		var block *pem.Block
@@ -52,13 +54,17 @@ func parseLeafCert(pemData string) *x509.Certificate {
 			return nil
 		}
 		if block.Type == "CERTIFICATE" {
-			cert, err := x509.ParseCertificate(block.Bytes)
-			if err != nil {
-				return nil
-			}
-			return cert
+			return block.Bytes
 		}
 	}
+}
+
+func parseLeafCert(pemData string) *x509.Certificate {
+	cert, err := x509.ParseCertificate(leafCertDER(pemData))
+	if err != nil {
+		return nil
+	}
+	return cert
 }
 
 // CertIsSelfSigned reports whether the leaf certificate in pemData is
@@ -86,12 +92,18 @@ func CertPublicKeySha256(pemData string) string {
 
 // CertSha256Hex returns the lowercase hex SHA256 of the whole certificate (DER),
 // matching `openssl x509 -fingerprint -sha256` and Clash/mihomo's `fingerprint`.
+//
+// The encoded bytes are hashed as they are and never parsed here. A node of an
+// external subscription carries whatever certificate its provider chose, and
+// parsing one stuffed with megabytes of empty subjectAltName URIs (two bytes
+// of DER each, a url.URL each once parsed) used to cost hundreds of megabytes
+// per Clash subscription request; a few at once took the whole process down.
 func CertSha256Hex(pemData string) string {
-	cert := parseLeafCert(pemData)
-	if cert == nil {
+	der := leafCertDER(pemData)
+	if len(der) == 0 {
 		return ""
 	}
-	sum := sha256.Sum256(cert.Raw)
+	sum := sha256.Sum256(der)
 	return hex.EncodeToString(sum[:])
 }
 
