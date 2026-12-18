@@ -99,7 +99,6 @@ func (a *APP) Start() error {
 }
 
 func (a *APP) Stop() {
-	a.cronJob.Stop()
 	err := a.subServer.Stop()
 	if err != nil {
 		logger.Warning("stop Sub Server err:", err)
@@ -108,6 +107,11 @@ func (a *APP) Stop() {
 	if err != nil {
 		logger.Warning("stop Web Server err:", err)
 	}
+	// Not before the servers: each of them can wait 30s for a request that is
+	// still in progress, and clients go on using the core meanwhile, so the
+	// stats and depletion jobs must run until then. Not after the core either,
+	// or the watchdog would start it again.
+	a.cronJob.Stop()
 	err = a.configService.StopCore()
 	if err != nil {
 		logger.Warning("stop Core err:", err)

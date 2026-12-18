@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/alireza0/s-ui/core"
+	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/database/model"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -112,5 +113,37 @@ func TestHeldStatsAreSavedInALaterBucket(t *testing.T) {
 	}
 	if saved != 600 || held() != 0 {
 		t.Fatalf("expected 600 bytes in the statistics and nothing held, got %d and %d rows held", saved, held())
+	}
+}
+
+// Traffic is counted inside the core instance and the stats job reads only a
+// running core, so what a client moved after the job's last run must be charged
+// when the core is stopped. Otherwise every restart gives that traffic away.
+func TestStopCoreChargesTrafficSinceLastSave(t *testing.T) {
+	s := lifecycleService(t)
+	db := database.GetDB()
+	alice := createClient(t, db, &model.Client{Enable: true, Name: "alice"})
+
+	if err := corePtr.Start([]byte(`{"log":{"level":"error"}}`)); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	t.Cleanup(func() { _ = corePtr.Stop() })
+
+	client, server := net.Pipe()
+	defer client.Close()
+	tracked := corePtr.GetInstance().SessionTracker().RoutedConnection(t.Context(), server,
+		adapter.InboundContext{Inbound: "in", User: "alice"}, nil, nil)
+	go func() {
+		_, _ = client.Write(make([]byte, 1000))
+	}()
+	if _, err := io.ReadFull(tracked, make([]byte, 1000)); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := s.StopCore(); err != nil {
+		t.Fatalf("StopCore: %v", err)
+	}
+	if got := reload(t, db, alice.Id); got.Up != 1000 {
+		t.Fatalf("expected the 1000 bytes alice sent before the stop to be charged, got %d", got.Up)
 	}
 }

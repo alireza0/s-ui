@@ -306,7 +306,7 @@ func (s *ConfigService) restartCoreWithConfig(config json.RawMessage) error {
 	}
 
 	if corePtr.IsRunning() {
-		if err := corePtr.Stop(); err != nil {
+		if err := s.stopCoreLocked(); err != nil {
 			logger.Error("restart sing-box err (stop):", err.Error())
 			return err
 		}
@@ -354,7 +354,16 @@ func (s *ConfigService) StopCore() error {
 
 // stopCoreLocked stops the core. The caller must hold lifecycleMu.
 func (s *ConfigService) stopCoreLocked() error {
-	if err := corePtr.Stop(); err != nil {
+	instance := corePtr.GetInstance()
+	err := corePtr.Stop()
+	// The instance takes its traffic counters with it, so whatever it counted
+	// since the last stats run is saved now. Only after the stop, once its
+	// connections are closed, and also when the stop returned an error: the
+	// instance is detached in both cases.
+	if sErr := (&StatsService{}).saveStoppedStats(instance); sErr != nil {
+		logger.Warning("save stats of the stopped core failed: ", sErr)
+	}
+	if err != nil {
 		return err
 	}
 	logger.Info("sing-box stopped")

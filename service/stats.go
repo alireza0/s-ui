@@ -47,12 +47,45 @@ func (s *StatsService) SaveStats(enableTraffic bool, bucketSeconds int64) error 
 	if st == nil {
 		return nil
 	}
-	drained := st.GetStats()
+	return s.saveDrained(*st.GetStats(), enableTraffic, bucketSeconds)
+}
 
+// saveStoppedStats charges the traffic a core instance counted after the last
+// SaveStats and before it was stopped. The counters belong to the instance and
+// SaveStats looks at a running core only, so every stop has to come through
+// here, otherwise nobody pays for those bytes.
+func (s *StatsService) saveStoppedStats(box *core.Box) error {
+	if box == nil || box.SessionTracker() == nil {
+		return nil
+	}
+	drained := *box.SessionTracker().GetStats()
+	if len(drained) == 0 {
+		return nil
+	}
+	// Read again here: the stats job got these two settings when it started.
+	settings := &SettingService{}
+	trafficAge, err := settings.GetTrafficAge()
+	var bucketSeconds int64
+	if err == nil {
+		bucketSeconds, err = settings.GetStatsBucketSeconds()
+	}
+	if err != nil {
+		// The counters are already zero, so the rows are kept for the next
+		// cycle, the same way a failed commit keeps them.
+		statsMu.Lock()
+		pendingStats = append(pendingStats, drained...)
+		statsMu.Unlock()
+		return err
+	}
+	return s.saveDrained(drained, trafficAge > 0, bucketSeconds)
+}
+
+// saveDrained commits traffic that was drained from a core's counters.
+func (s *StatsService) saveDrained(drained []model.Stats, enableTraffic bool, bucketSeconds int64) error {
 	statsMu.Lock()
 	// Anything a previous cycle could not commit goes in ahead of this one,
 	// folded so a run of failed cycles cannot grow it without bound (#1294).
-	batch := mergeStats(append(pendingStats, (*drained)...))
+	batch := mergeStats(append(pendingStats, drained...))
 	pendingStats = nil
 	online := &onlines{}
 	statsMu.Unlock()
@@ -78,8 +111,9 @@ func (s *StatsService) SaveStats(enableTraffic bool, bucketSeconds int64) error 
 		statsMu.Lock()
 		if err != nil {
 			// Hold the drained traffic for the next cycle rather than dropping
-			// it on the floor.
-			pendingStats = batch
+			// it on the floor. Added to what is held, not assigned: a stop of
+			// the core saves next to the stats job, and both may fail.
+			pendingStats = append(batch, pendingStats...)
 		} else {
 			onlineResources = online
 		}
