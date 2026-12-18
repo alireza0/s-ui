@@ -70,7 +70,7 @@ func GetDb(exclude string) ([]byte, error) {
 	}
 
 	for _, t := range schema() {
-		if excluded[t.name] {
+		if excluded[t.name] || t.copyRows == nil {
 			continue
 		}
 		if err := t.copyRows(db, backupDb); err != nil {
@@ -152,6 +152,10 @@ func importDB(file multipart.File) ([]string, error) {
 		return nil, err
 	}
 
+	if err = keepSessions(tempPath); err != nil {
+		return nil, err
+	}
+
 	// Renaming out from under a -wal/-shm pair leaves those sidecars beside the
 	// imported file, and SQLite recovers the wrong database's pages into it.
 	if sqlDB, e := db.DB(); e == nil {
@@ -193,6 +197,44 @@ func importDB(file multipart.File) ([]string, error) {
 
 	logger.Info("database imported; previous database kept at ", fallbackPath)
 	return cleared, nil
+}
+
+// keepSessions replaces whatever sessions the database at path holds with the
+// ones the running panel has, so that they are still there once that file has
+// become the live database.
+//
+// Who is signed in is a matter of this panel, not of the file being restored.
+// The page that started the restore must come through it signed in: otherwise
+// its next poll sends it to the login form before it has told the operator
+// where the panel comes back (#1374). Nor may a restore revive a session that
+// was ended after the uploaded file was made.
+func keepSessions(path string) error {
+	var sessions []model.Session
+	if err := db.Find(&sessions).Error; err != nil {
+		return common.NewErrorf("Error reading sessions: %v", err)
+	}
+
+	candidate, err := gorm.Open(sqlite.Open(path), &gorm.Config{Logger: gormlogger.Discard})
+	if err != nil {
+		return common.NewErrorf("Error checking db: %v", err)
+	}
+	defer func() {
+		if sqlDB, e := candidate.DB(); e == nil {
+			_ = sqlDB.Close()
+		}
+	}()
+
+	// Backups made before there was a sessions table come without one.
+	if err = candidate.AutoMigrate(&model.Session{}); err == nil {
+		err = candidate.Where("1 = 1").Delete(&model.Session{}).Error
+	}
+	if err == nil && len(sessions) > 0 {
+		err = candidate.Create(&sessions).Error
+	}
+	if err != nil {
+		return common.NewErrorf("Error keeping sessions: %v", err)
+	}
+	return nil
 }
 
 // validateImport rejects a SQLite file that is not an s-ui database, before it

@@ -33,6 +33,7 @@ func seedEveryTable(t *testing.T) {
 		&model.Stats{DateTime: 1, Resource: "user", Tag: "someone", Direction: true, Traffic: 42},
 		&model.Client{Name: "someone", Enable: true, Config: json.RawMessage(`{}`), Inbounds: json.RawMessage(`[]`), Links: json.RawMessage(`[]`)},
 		&model.Changes{DateTime: 1, Actor: "admin", Key: "clients", Action: "new", Obj: json.RawMessage(`"someone"`)},
+		&model.Session{Token: "a-session", Username: "admin", Expiry: 1},
 	}
 	for _, row := range rows {
 		if err := db.Create(row).Error; err != nil {
@@ -84,6 +85,14 @@ func TestBackupCarriesEveryTable(t *testing.T) {
 		}
 		if live == 0 {
 			t.Errorf("table %q had no rows to back up; the fixture needs one", table.name)
+		}
+		// A session is a login to this panel. Whoever reads a backup that
+		// held one would be handed that login along with it.
+		if table.copyRows == nil {
+			if backed != 0 {
+				t.Errorf("table %q is not part of a backup, yet the backup has %d of its rows", table.name, backed)
+			}
+			continue
 		}
 		if backed != live {
 			t.Errorf("table %q: backup has %d rows, live database has %d", table.name, backed, live)

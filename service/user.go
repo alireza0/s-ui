@@ -9,6 +9,8 @@ import (
 	"github.com/alireza0/s-ui/logger"
 	"github.com/alireza0/s-ui/util"
 	"github.com/alireza0/s-ui/util/common"
+
+	"gorm.io/gorm"
 )
 
 type UserService struct {
@@ -72,9 +74,80 @@ func (s *UserService) UpdateFirstUser(username string, password string) error {
 	} else if err != nil {
 		return err
 	}
+	oldUsername := user.Username
 	user.Username = username
 	user.Password = hashedPass
-	return db.Save(user).Error
+	return saveCredentials(user, oldUsername)
+}
+
+// saveCredentials writes the changed credentials of user and, in the same
+// transaction, removes all sessions of the account. They are stored under
+// oldUsername, the name it had until now. A session obtained with the old
+// credentials must not outlast them.
+//
+// It also removes the sessions of users that do not exist. After a restore the
+// panel's live sessions stand next to the users of the uploaded database, and
+// one whose account is not among them would otherwise never be ended.
+func saveCredentials(user *model.User, oldUsername string) error {
+	return database.GetDB().Transaction(func(tx *gorm.DB) error {
+		if err := tx.Save(user).Error; err != nil {
+			return err
+		}
+		return tx.Exec("DELETE FROM sessions WHERE username = ? OR username NOT IN (SELECT username FROM users)", oldUsername).Error
+	})
+}
+
+// maxSessionLifetime is the longest a session may last, and what it gets when
+// sessionMaxAge is 0. With 0 the browser keeps the cookie until it is closed,
+// but securecookie stops accepting the signature after 30 days (its default)
+// regardless of the setting, so the session does not last longer either.
+const maxSessionLifetime = 30 * 24 * time.Hour
+
+// NewSession stores a session for a login of username and returns its token,
+// the value the cookie is to hold. maxAge is the sessionMaxAge setting, in
+// minutes.
+func (s *UserService) NewSession(username string, maxAge int) (string, error) {
+	db := database.GetDB()
+	now := time.Now()
+	// Expired sessions are cleared out here, and only here.
+	err := db.Where("expiry <= ?", now.Unix()).Delete(&model.Session{}).Error
+	if err != nil {
+		return "", err
+	}
+	lifetime := maxSessionLifetime
+	if maxAge > 0 && time.Duration(maxAge) < lifetime/time.Minute {
+		lifetime = time.Duration(maxAge) * time.Minute
+	}
+	session := &model.Session{
+		Token:    common.Random(32),
+		Username: username,
+		Expiry:   now.Add(lifetime).Unix(),
+	}
+	err = db.Create(session).Error
+	if err != nil {
+		return "", err
+	}
+	return session.Token, nil
+}
+
+// SessionUser returns the username of the session token belongs to. It returns
+// "" when no session answers to the token: none was ever issued, it ran out, or
+// it was ended by a logout or a change of credentials. An error means only that
+// the lookup did not work; the session may well be alive.
+func (s *UserService) SessionUser(token string) (string, error) {
+	if token == "" {
+		return "", nil
+	}
+	var username string
+	err := database.GetDB().Model(model.Session{}).
+		Where("token = ? AND expiry > ?", token, time.Now().Unix()).
+		Select("username").Scan(&username).Error
+	return username, err
+}
+
+// EndSession removes the session token belongs to. Having none is no error.
+func (s *UserService) EndSession(token string) error {
+	return database.GetDB().Where("token = ?", token).Delete(&model.Session{}).Error
 }
 
 func (s *UserService) Login(username string, password string, remoteIP string) (string, error) {
@@ -186,7 +259,7 @@ func (s *UserService) ChangePass(loginUser string, oldPass string, newUser strin
 	}
 	user.Username = newUser
 	user.Password = hashedPass
-	return db.Save(user).Error
+	return saveCredentials(user, loginUser)
 }
 
 func (s *UserService) LoadTokens() ([]byte, error) {

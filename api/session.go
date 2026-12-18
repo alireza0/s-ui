@@ -6,13 +6,14 @@ import (
 	"strings"
 
 	"github.com/alireza0/s-ui/database/model"
+	"github.com/alireza0/s-ui/service"
 
 	"github.com/gin-contrib/sessions"
 	"github.com/gin-gonic/gin"
 )
 
 const (
-	loginUser = "LOGIN_USER"
+	loginSession = "LOGIN_SESSION"
 )
 
 func init() {
@@ -70,8 +71,12 @@ func requestIsHTTPS(c *gin.Context) bool {
 }
 
 func SetLoginUser(c *gin.Context, userName string, maxAge int) error {
+	token, err := (&service.UserService{}).NewSession(userName, maxAge)
+	if err != nil {
+		return err
+	}
 	s := sessions.Default(c)
-	s.Set(loginUser, userName)
+	s.Set(loginSession, token)
 	s.Options(sessionOptions(c, maxAge))
 	return s.Save()
 }
@@ -82,25 +87,41 @@ func SetMaxAge(c *gin.Context) error {
 	return s.Save()
 }
 
+// GetLoginUser returns the name of the user this request is logged in as, or
+// "" if it is not logged in.
+//
+// The signature on the cookie shows that the panel issued it once, and no more
+// than that. While the cookie held the username and that was taken at its
+// word, a copy stayed good after a logout, after the password was changed and
+// even after the username was gone, for as long as the signature was accepted.
+// The cookie now holds a token that is looked up for every request, in a
+// record the server is able to remove.
 func GetLoginUser(c *gin.Context) string {
+	userName, err := sessionUser(c)
+	if err != nil {
+		return ""
+	}
+	return userName
+}
+
+func sessionUser(c *gin.Context) (string, error) {
 	s := sessions.Default(c)
-	obj := s.Get(loginUser)
-	if obj == nil {
-		return ""
-	}
-	objStr, ok := obj.(string)
-	if !ok {
-		return ""
-	}
-	return objStr
+	token, _ := s.Get(loginSession).(string)
+	return (&service.UserService{}).SessionUser(token)
 }
 
 func IsLogin(c *gin.Context) bool {
 	return GetLoginUser(c) != ""
 }
 
-func ClearSession(c *gin.Context) {
+func ClearSession(c *gin.Context) error {
 	s := sessions.Default(c)
+	// The expired cookie sent below makes this browser forget its copy and
+	// does nothing about any other. Ending the session is done here.
+	var err error
+	if token, ok := s.Get(loginSession).(string); ok {
+		err = (&service.UserService{}).EndSession(token)
+	}
 	s.Clear()
 	// Same attributes as the cookie being replaced. A browser matches the
 	// deletion against Path and Secure, so an expiry written with different
@@ -109,4 +130,5 @@ func ClearSession(c *gin.Context) {
 	o.MaxAge = -1
 	s.Options(o)
 	s.Save()
+	return err
 }

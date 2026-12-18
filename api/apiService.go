@@ -346,6 +346,12 @@ func (a *ApiService) ChangePass(c *gin.Context) {
 	newPass := c.Request.FormValue("newPass")
 	err := a.UserService.ChangePass(loginUser, oldPass, newUsername, newPass)
 	if err == nil {
+		// Every session of the account went with the old credentials, this
+		// one included. The caller gets a new one, filed under the new name.
+		sessionMaxAge, _ := a.SettingService.GetSessionMaxAge()
+		if err := SetLoginUser(c, newUsername, sessionMaxAge); err != nil {
+			logger.Warning("unable to renew the session after a credentials change: ", err)
+		}
 		logger.Info("change user credentials success")
 		jsonMsg(c, "save", nil)
 	} else {
@@ -488,8 +494,7 @@ func (a *ApiService) Logout(c *gin.Context) {
 	if loginUser != "" {
 		logger.Infof("user %s logout", loginUser)
 	}
-	ClearSession(c)
-	jsonMsg(c, "", nil)
+	jsonMsg(c, "", ClearSession(c))
 }
 
 func (a *ApiService) LoadTokens() ([]byte, error) {

@@ -75,7 +75,17 @@ func pureJsonMsg(c *gin.Context, success bool, msg string) {
 }
 
 func checkLogin(c *gin.Context) {
-	if IsLogin(c) {
+	userName, err := sessionUser(c)
+	if err != nil {
+		// 503 and not 401. A session that could not be looked up has not
+		// thereby ended, and the page takes a 401 as the order to sign
+		// itself out. It happens during a restore, for instance, which
+		// closes the database for a moment.
+		logger.Warning("unable to check the session: ", err)
+		c.AbortWithStatusJSON(http.StatusServiceUnavailable, Msg{Success: false, Msg: "unable to check the session"})
+		return
+	}
+	if userName != "" {
 		c.Next()
 		return
 	}
