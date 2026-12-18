@@ -21,6 +21,11 @@ type Msg struct {
 // could put anything in the login log and in the key the rate limiter counts
 // against.
 func getRemoteIp(c *gin.Context) string {
+	// gin decides by the peer's address only, and the core shares that
+	// address with a proxy on this host: see fromCore.
+	if !isTrustedProxy(c) {
+		return c.RemoteIP()
+	}
 	return c.ClientIP()
 }
 

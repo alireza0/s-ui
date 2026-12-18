@@ -94,7 +94,7 @@ func requestIsHTTPS(c *gin.Context) bool {
 	if !strings.EqualFold(c.GetHeader("X-Forwarded-Proto"), "https") {
 		return false
 	}
-	return isTrustedProxy(c.RemoteIP())
+	return isTrustedProxy(c)
 }
 
 func SetLoginUser(c *gin.Context, userName string, maxAge int) error {

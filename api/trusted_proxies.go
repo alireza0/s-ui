@@ -2,7 +2,10 @@ package api
 
 import (
 	"net"
+	"net/http"
 	"sync/atomic"
+
+	"github.com/alireza0/s-ui/core"
 
 	"github.com/gin-gonic/gin"
 )
@@ -27,16 +30,31 @@ func SetTrustedProxies(engine *gin.Engine, nets []*net.IPNet) error {
 	return nil
 }
 
-func isTrustedProxy(remoteIP string) bool {
-	ip := net.ParseIP(remoteIP)
+// isTrustedProxy reports whether the request came from one of those peers, and
+// not from the core, which can have the address of one.
+func isTrustedProxy(c *gin.Context) bool {
+	ip := net.ParseIP(c.RemoteIP())
 	nets := trustedProxyNets.Load()
 	if ip == nil || nets == nil {
 		return false
 	}
 	for _, n := range *nets {
 		if n.Contains(ip) {
-			return true
+			return !fromCore(c)
 		}
 	}
 	return false
+}
+
+// fromCore reports whether the request arrived over a connection the core
+// dialed.
+//
+// A peer's address does not make it a proxy. The core dials from this host, so
+// a proxy client who asks an inbound for 127.0.0.1:<panel port> comes in from
+// loopback just as a reverse proxy would. Its X-Forwarded-For used to be
+// believed, which let the client pick the address the login limiter counted
+// against. Such a peer is never a proxy, whichever address it has.
+func fromCore(c *gin.Context) bool {
+	local, ok := c.Request.Context().Value(http.LocalAddrContextKey).(net.Addr)
+	return ok && core.Dialed(c.Request.RemoteAddr, local.String())
 }

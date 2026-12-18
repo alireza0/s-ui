@@ -227,7 +227,8 @@ func NewBox(options Options) (*Box, error) {
 	}
 	service.MustRegister[adapter.NetworkManager](ctx, networkManager)
 	connectionManager := route.NewConnectionManager(ctx, logFactory.NewLogger("connection"))
-	service.MustRegister[adapter.ConnectionManager](ctx, connectionManager)
+	// Registered wrapped: the panel has to tell a connection the core dialed from one of its reverse proxy, see dialed.go.
+	service.MustRegister[adapter.ConnectionManager](ctx, &dialRecorder{connectionManager})
 	// Must register after ConnectionManager: the Apple HTTP engine's proxy bridge reads it from the context when Manager.Start resolves the default client.
 	httpClientManager := httpclient.NewManager(ctx, logFactory.NewLogger("httpclient"), options.HTTPClients, routeOptions.DefaultHTTPClient)
 	service.MustRegister[adapter.HTTPClientManager](ctx, httpClientManager)
