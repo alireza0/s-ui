@@ -153,9 +153,11 @@ func (s *InboundService) Save(tx *gorm.DB, act string, data json.RawMessage, ini
 			return err
 		}
 		if inbound.TlsId > 0 {
-			err = tx.Model(model.Tls{}).Where("id = ?", inbound.TlsId).Find(&inbound.Tls).Error
+			// First and not Find: for a deleted pair Find returns no error and an
+			// empty pair, and the inbound would be saved and started without TLS
+			err = tx.Model(model.Tls{}).Where("id = ?", inbound.TlsId).First(&inbound.Tls).Error
 			if err != nil {
-				return err
+				return common.NewErrorf("tls %d: %v", inbound.TlsId, err)
 			}
 		}
 		var oldTag string

@@ -79,9 +79,11 @@ func (s *ServicesService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 		}
 
 		if srv.TlsId > 0 {
-			err = tx.Model(model.Tls{}).Where("id = ?", srv.TlsId).Find(&srv.Tls).Error
+			// First and not Find: for a deleted pair Find returns no error and an
+			// empty pair, and the service would be saved and started without TLS
+			err = tx.Model(model.Tls{}).Where("id = ?", srv.TlsId).First(&srv.Tls).Error
 			if err != nil {
-				return err
+				return common.NewErrorf("tls %d: %v", srv.TlsId, err)
 			}
 		}
 
