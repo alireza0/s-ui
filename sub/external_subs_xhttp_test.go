@@ -170,6 +170,37 @@ func TestExternalSubsSingBoxJSONUnchanged(t *testing.T) {
 	}
 }
 
+func TestExternalSubsSingBoxJSONNodesOnly(t *testing.T) {
+	// Provider JSON may only add servers. Types that do something on the host
+	// (tor starts executable_path) and options pointing at host files are cut.
+	const body = `{"outbounds":[
+		{"type":"tor","tag":"tor","executable_path":"/bin/echo","extra_args":["x"],"data_directory":"/tmp/x"},
+		{"type":"bridge","tag":"bridge","interface":"eth0"},
+		{"Type":"tor","tag":"folded","executable_path":"/bin/echo"},
+		{"type":"ssh","tag":"ssh","server":"192.0.2.31","user":"u","password":"p","Private_Key_Path":"/etc/shadow"},
+		{"type":"trojan","tag":"node","server":"192.0.2.30","server_port":443,"password":"p","netns":"/proc/1/ns/net","protect_path":"/run/x",
+		 "TLS":{"enabled":true,"server_name":"json.example","certificate_path":"/dev/zero","Client_Certificate_Path":"/a","client_key_path":"/b",
+		  "ech":{"enabled":true,"config":["c"],"config_path":"/c"}},
+		 "transport":{"type":"ws","path":"/json"}}
+	]}`
+	want := []map[string]interface{}{
+		{"type": "ssh", "tag": "ssh", "server": "192.0.2.31", "user": "u", "password": "p"},
+		{"type": "trojan", "tag": "node", "server": "192.0.2.30", "server_port": float64(443), "password": "p",
+			"TLS":       map[string]interface{}{"enabled": true, "server_name": "json.example", "ech": map[string]interface{}{"enabled": true, "config": []interface{}{"c"}}},
+			"transport": map[string]interface{}{"type": "ws", "path": "/json"}},
+	}
+	server := externalSubTestServer(t, body)
+	for _, parse := range []func(string) ([]map[string]interface{}, error){
+		util.GetExternalSub,
+		util.GetExternalSubForClash,
+	} {
+		got, err := parse(server.URL)
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("external JSON nodes not restricted: got=%v err=%v", got, err)
+		}
+	}
+}
+
 func TestExternalSubsDuplicateNamesAcrossSources(t *testing.T) {
 	uris, _ := fourXHTTPLinks(t)
 	server := externalSubTestServer(t, strings.Join(uris, "\n"))
