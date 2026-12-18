@@ -209,6 +209,26 @@ func validateImport(path string) error {
 		}
 	}
 
+	// The upload also brings its own schema text, and that text gets executed
+	// a second time: when gorm's SQLite migrator drops or alters a column it
+	// takes the table's CREATE TABLE out of sqlite_master, cuts it at the
+	// commas and runs the pieces joined up again. Its splitter is blind to SQL
+	// comments, and go-sqlite3 executes every statement found in one string,
+	// so something harmless as stored can return as separate statements, an
+	// ATTACH DATABASE that writes outside the db folder included. The legacy
+	// migrations and AutoMigrate are about to do exactly that with this file.
+	// With no semicolon in it the rebuilt text can only be a single CREATE
+	// TABLE, however the splitter reads it, and gorm never writes one itself.
+	var definitions []string
+	if err := candidate.Raw("SELECT sql FROM sqlite_master WHERE type IN ('table', 'index') AND sql IS NOT NULL").Scan(&definitions).Error; err != nil {
+		return common.NewErrorf("Error checking db schema: %v", err)
+	}
+	for _, definition := range definitions {
+		if strings.Contains(definition, ";") {
+			return common.NewError("Not an s-ui database: the schema holds more than one statement")
+		}
+	}
+
 	// The file parses and carries the expected tables, but its pages may still
 	// be corrupt: quick_check is the cheap integrity scan (a full
 	// integrity_check re-validates every index entry, which an upload is not
