@@ -172,7 +172,46 @@ func (t *SessionTracker) leave(session *Session) {
 	delete(t.sessions, session.ID)
 }
 
+// routeSession fills in what only routing knows about a session that was
+// entered ahead of it. Only the chosen outbound's counters are returned: the
+// connection has carried the session's, the inbound's and the user's since it
+// was entered.
+func (t *SessionTracker) routeSession(session *Session, metadata adapter.InboundContext, matchedRule adapter.Rule, matchOutbound adapter.Outbound) ([]*atomic.Int64, []*atomic.Int64) {
+	outbound := metadata.RouteOutbound
+	if outbound == "" && matchOutbound != nil {
+		outbound = matchOutbound.Tag()
+	}
+	rule := metadata.RouteRule
+	if rule == "" && matchedRule != nil {
+		rule = matchedRule.String()
+	}
+
+	t.access.Lock()
+	defer t.access.Unlock()
+	session.Outbound = outbound
+	session.Rule = rule
+	// The session was entered before sniffing, which may since have learnt the
+	// name or rewritten the destination.
+	session.Destination = metadata.Destination
+	if metadata.Domain != "" {
+		session.Domain = metadata.Domain
+	} else {
+		session.Domain = metadata.Destination.Fqdn
+	}
+	if outbound == "" {
+		return nil, nil
+	}
+	counter := t.loadOrCreateCounter(t.outbounds, outbound)
+	return []*atomic.Int64{counter.read}, []*atomic.Int64{counter.write}
+}
+
 func (t *SessionTracker) RoutedConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, matchedRule adapter.Rule, matchOutbound adapter.Outbound) net.Conn {
+	// A session entered by another inbound, the one that detoured here, is
+	// not this connection's: it gets its own below.
+	if entered, loaded := ctx.Value(enteredSessionKey{}).(*sessionConn); loaded && entered.session.Inbound == metadata.Inbound {
+		readCounter, writeCounter := t.routeSession(entered.session, metadata, matchedRule, matchOutbound)
+		return bufio.NewInt64CounterConn(conn, readCounter, writeCounter)
+	}
 	session, readCounter, writeCounter := t.newSession(metadata, matchedRule, matchOutbound, N.NetworkTCP)
 	tracked := &sessionConn{
 		ExtendedConn: bufio.NewInt64CounterConn(conn, readCounter, writeCounter),
@@ -184,6 +223,11 @@ func (t *SessionTracker) RoutedConnection(ctx context.Context, conn net.Conn, me
 }
 
 func (t *SessionTracker) RoutedPacketConnection(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, matchedRule adapter.Rule, matchOutbound adapter.Outbound) N.PacketConn {
+	if entered, loaded := ctx.Value(enteredSessionKey{}).(*sessionPacketConn); loaded && entered.session.Inbound == metadata.Inbound {
+		readCounter, writeCounter := t.routeSession(entered.session, metadata, matchedRule, matchOutbound)
+		entered.unrouted.Store(false)
+		return bufio.NewInt64CounterPacketConn(conn, readCounter, nil, writeCounter, nil)
+	}
 	session, readCounter, writeCounter := t.newSession(metadata, matchedRule, matchOutbound, N.NetworkUDP)
 	tracked := &sessionPacketConn{
 		PacketConn: bufio.NewInt64CounterPacketConn(conn, readCounter, nil, writeCounter, nil),
@@ -234,12 +278,13 @@ func (t *SessionTracker) GetStats() *[]model.Stats {
 func (t *SessionTracker) Sessions() []SessionInfo {
 	// Only the list is taken under the lock. Formatting every address of a
 	// busy server takes milliseconds, and holding the tracker that long would
-	// stall every connection being opened or closed meanwhile; a session's
-	// fields do not change after it is created, and its counters are atomic.
+	// stall every connection being opened or closed meanwhile. Values are
+	// taken, not pointers: routeSession writes to a session that is already
+	// in the list. The counters are atomic.
 	t.access.Lock()
-	live := make([]*Session, 0, len(t.sessions))
+	live := make([]Session, 0, len(t.sessions))
 	for _, session := range t.sessions {
-		live = append(live, session)
+		live = append(live, *session)
 	}
 	t.access.Unlock()
 
@@ -356,6 +401,11 @@ type sessionPacketConn struct {
 	tracker   *SessionTracker
 	session   *Session
 	closeOnce sync.Once
+	// unrouted holds from entry until an outbound has been chosen. Meanwhile
+	// the reader must not be unwrapped: hijack-dns receives the packets that
+	// sniffing read beside the connection and adds them to every counter it
+	// finds by unwrapping, and ours counted them when they were read.
+	unrouted atomic.Bool
 }
 
 func (c *sessionPacketConn) Close() error {
@@ -370,7 +420,7 @@ func (c *sessionPacketConn) Upstream() any {
 }
 
 func (c *sessionPacketConn) ReaderReplaceable() bool {
-	return true
+	return !c.unrouted.Load()
 }
 
 func (c *sessionPacketConn) WriterReplaceable() bool {

@@ -52,6 +52,7 @@ type Box struct {
 	dnsRouter           *dns.Router
 	connection          *route.ConnectionManager
 	router              *route.Router
+	inboundRouter       adapter.Router
 	referenceManager    *route.ReferenceManager
 	httpClientService   adapter.LifecycleService
 	internalService     []adapter.LifecycleService
@@ -304,6 +305,10 @@ func NewBox(options Options) (*Box, error) {
 			return nil, E.Cause(err, "initialize endpoint[", i, "]")
 		}
 	}
+	// The inbounds get the router through the session tracker: a user's
+	// connection is then counted and closable, however the router ends it.
+	sessionTracker := NewSessionTracker()
+	inboundRouter := &sessionRouter{Router: router, tracker: sessionTracker}
 	for i, inboundOptions := range options.Inbounds {
 		var tag string
 		if inboundOptions.Tag != "" {
@@ -313,7 +318,7 @@ func NewBox(options Options) (*Box, error) {
 		}
 		err = inboundManager.Create(
 			ctx,
-			router,
+			inboundRouter,
 			logFactory.NewLogger(F.ToString("inbound/", inboundOptions.Type, "[", tag, "]")),
 			tag,
 			inboundOptions.Type,
@@ -474,7 +479,6 @@ func NewBox(options Options) (*Box, error) {
 	if err != nil {
 		return nil, E.Cause(err, "initialize router")
 	}
-	sessionTracker := NewSessionTracker()
 	router.AppendTracker(sessionTracker)
 
 	return &Box{
@@ -488,6 +492,7 @@ func NewBox(options Options) (*Box, error) {
 		dnsRouter:           dnsRouter,
 		connection:          connectionManager,
 		router:              router,
+		inboundRouter:       inboundRouter,
 		referenceManager:    referenceManager,
 		httpClientService:   httpClientService,
 		createdAt:           createdAt,

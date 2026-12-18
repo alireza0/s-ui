@@ -25,7 +25,7 @@ func (c *Core) AddInbound(config []byte) error {
 
 	return box.inbound.Create(
 		box.scope.Context(),
-		box.router,
+		box.inboundRouter,
 		box.logFactory.NewLogger("inbound/"+inbound_config.Type+"["+inbound_config.Tag+"]"),
 		inbound_config.Tag,
 		inbound_config.Type,
