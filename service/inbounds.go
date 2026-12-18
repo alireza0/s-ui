@@ -1,6 +1,7 @@
 package service
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -269,6 +270,42 @@ func (s *InboundService) hasUser(inboundType string) bool {
 	return false
 }
 
+// opensWithoutUsers reports whether the core still admits somebody once the
+// inbound's user list is empty. mixed, socks and http stop asking for
+// credentials altogether; multi-user shadowsocks 2022 and snell fall back to
+// the inbound's own key, which every client's link carries. All other types
+// turn everybody away on an empty list.
+func (s *InboundService) opensWithoutUsers(inboundType string, inbound map[string]interface{}) bool {
+	switch inboundType {
+	case "mixed", "socks", "http", "snell":
+		return true
+	case "shadowsocks":
+		method, _ := inbound["method"].(string)
+		managed, _ := inbound["managed"].(bool)
+		return !managed && (method == "2022-blake3-aes-128-gcm" || method == "2022-blake3-aes-256-gcm")
+	}
+	return false
+}
+
+// lockedUser builds a user that cannot be used to log in: name and secret are
+// random and saved nowhere. An inbound holding it goes on demanding
+// credentials instead of running without authentication.
+func (s *InboundService) lockedUser(inboundType string) json.RawMessage {
+	name, secret := common.Random(32), common.Random(32)
+	var user map[string]string
+	switch inboundType {
+	case "shadowsocks":
+		// The core expects a 2022 user key in base64
+		user = map[string]string{"name": name, "password": base64.StdEncoding.EncodeToString([]byte(secret))}
+	case "snell":
+		user = map[string]string{"name": name, "userkey": secret}
+	default:
+		user = map[string]string{"username": name, "password": secret}
+	}
+	userJson, _ := json.Marshal(user)
+	return userJson
+}
+
 func (s *InboundService) fetchUsers(db *gorm.DB, inboundType string, condition string, args []any, inbound map[string]interface{}) ([]json.RawMessage, error) {
 	if inboundType == "shadowtls" {
 		version, _ := inbound["version"].(float64)
@@ -276,9 +313,10 @@ func (s *InboundService) fetchUsers(db *gorm.DB, inboundType string, condition s
 			return nil, nil
 		}
 	}
+	configKey := inboundType
 	if inboundType == "shadowsocks" {
 		method, _ := inbound["method"].(string)
-		inboundType = util.ShadowsocksClientConfigKey(method)
+		configKey = util.ShadowsocksClientConfigKey(method)
 	}
 
 	var users []string
@@ -286,9 +324,23 @@ func (s *InboundService) fetchUsers(db *gorm.DB, inboundType string, condition s
 	err := db.Raw(
 		fmt.Sprintf(`SELECT json_extract(CAST(clients.config AS TEXT), "$.%s")
 		FROM clients WHERE enable = true AND %s`,
-			inboundType, condition), args...).Scan(&users).Error
+			configKey, condition), args...).Scan(&users).Error
 	if err != nil {
 		return nil, err
+	}
+	if len(users) == 0 && s.opensWithoutUsers(inboundType, inbound) {
+		// The inbound has clients, only none that is enabled right now
+		// (disabled, expired or out of quota). Handing the core an empty
+		// list would admit them again, and on mixed, socks and http anyone
+		// else as well, so it gets a single user that nobody can be.
+		var disabled int64
+		err = db.Raw(fmt.Sprintf("SELECT COUNT(*) FROM clients WHERE %s", condition), args...).Scan(&disabled).Error
+		if err != nil {
+			return nil, err
+		}
+		if disabled > 0 {
+			return []json.RawMessage{s.lockedUser(inboundType)}, nil
+		}
 	}
 	stripVision := false
 	if inboundType == "vless" {
@@ -386,7 +438,54 @@ func (s *InboundService) enabledClientNames(tx *gorm.DB, inboundId uint) (map[st
 	return keep, nil
 }
 
+// lostLastClient reports whether an inbound whose clients were just changed
+// has no client assigned any more, enabled or disabled, and is of a type the
+// core would keep serving on the resulting empty user list (see
+// opensWithoutUsers).
+func (s *InboundService) lostLastClient(tx *gorm.DB, inbound *model.Inbound) (bool, error) {
+	var options map[string]interface{}
+	if len(inbound.Options) > 0 {
+		if err := json.Unmarshal(inbound.Options, &options); err != nil {
+			return false, err
+		}
+	}
+	if !s.opensWithoutUsers(inbound.Type, options) {
+		return false, nil
+	}
+	var assigned int64
+	err := tx.Raw(
+		"SELECT COUNT(*) FROM clients, json_each(CAST(clients.inbounds AS TEXT)) AS je WHERE je.value = ?",
+		inbound.Id).Scan(&assigned).Error
+	return assigned == 0, err
+}
+
 func (s *InboundService) UpdateInboundsUsers(tx *gorm.DB, ids []uint) error {
+	var inbounds []*model.Inbound
+	// A disabled inbound is not in the core, and re-adding it here would turn it back on
+	err := tx.Model(model.Inbound{}).Preload("Tls").Where("id in ? AND enable = ?", ids, true).Find(&inbounds).Error
+	if err != nil {
+		return err
+	}
+	// Deleting or unassigning the last client of an inbound must not turn it
+	// into an open one. Once the client is gone the inbound looks just like one
+	// the operator created without clients, so it is disabled: that is visible
+	// in the panel, and enabling it again is a deliberate step. The database
+	// comes first, so that a core which is down does not start with it later.
+	for _, inbound := range inbounds {
+		lost, err := s.lostLastClient(tx, inbound)
+		if err != nil {
+			return err
+		}
+		if !lost {
+			continue
+		}
+		err = tx.Model(model.Inbound{}).Where("id = ?", inbound.Id).Update("enable", false).Error
+		if err != nil {
+			return err
+		}
+		inbound.Enable = false
+		logger.Warning("inbound ", inbound.Tag, " has been disabled: no client is assigned to it any more, and with an empty user list it would accept connections it used to refuse")
+	}
 	// Held for the whole loop below, which interleaves DB queries with core
 	// calls. Re-reading the instance after each query would let a restart
 	// swap the box mid-loop; a nil here just means the core is down.
@@ -394,13 +493,16 @@ func (s *InboundService) UpdateInboundsUsers(tx *gorm.DB, ids []uint) error {
 	if box == nil {
 		return nil
 	}
-	var inbounds []*model.Inbound
-	// A disabled inbound is not in the core, and re-adding it here would turn it back on
-	err := tx.Model(model.Inbound{}).Preload("Tls").Where("id in ? AND enable = ?", ids, true).Find(&inbounds).Error
-	if err != nil {
-		return err
-	}
 	for _, inbound := range inbounds {
+		if !inbound.Enable {
+			err = corePtr.RemoveInbound(inbound.Tag)
+			if err != nil && err != os.ErrInvalid {
+				return err
+			}
+			// The listener is gone, but connections it already accepted are not
+			box.SessionTracker().CloseByInbound(inbound.Tag)
+			continue
+		}
 		inboundConfig, err := inbound.MarshalJSON()
 		if err != nil {
 			return err

@@ -5,6 +5,12 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 )
 
+// IsMultiUser reports whether the inbound checks user keys. One built without
+// users does not, and has to be rebuilt to get its first ones.
+func (h *Inbound) IsMultiUser() bool {
+	return h.multiService != nil
+}
+
 // UpdateUsers swaps the user list of a running multi-user inbound, so adding or
 // removing a client does not need the inbound to be torn down and rebuilt.
 //

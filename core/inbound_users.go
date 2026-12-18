@@ -63,7 +63,9 @@ func (c *Core) UpdateInboundUsers(config []byte) (bool, error) {
 		if len(options.Users) == 0 {
 			return false, nil
 		}
-		if in, ok := inb.(*suiSnell.Inbound); ok {
+		// One running without users has no user list to swap; it gets its
+		// first users by being rebuilt, like the one that loses its last.
+		if in, ok := inb.(*suiSnell.Inbound); ok && in.IsMultiUser() {
 			return true, in.UpdateUsers(options.Users)
 		}
 	case *option.ShadowsocksInboundOptions:
