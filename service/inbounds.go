@@ -542,6 +542,34 @@ func (s *InboundService) UpdateInboundsUsers(tx *gorm.DB, ids []uint) error {
 	return nil
 }
 
+// RestoreInboundsUsers puts the stored users back on the given inbounds. It is
+// for a save that handed its own users to the core with UpdateInboundsUsers and
+// then did not commit: the database rolls back, the core does not. An inbound
+// updated before the one that refused would go on serving a client the panel
+// does not list on it, and nothing done to that client later, deleting or
+// expiring it included, would reach that inbound. The inbound that refused had
+// been removed for its rebuild and is started again here.
+func (s *InboundService) RestoreInboundsUsers(ids []uint) {
+	if len(ids) == 0 {
+		return
+	}
+	// Only reads, but in a transaction: it takes the write lock a save holds,
+	// and so cannot overwrite the users a concurrent save has just pushed.
+	err := database.GetDB().Transaction(func(tx *gorm.DB) error {
+		// Each inbound on its own, so that one which cannot be restored does
+		// not leave those after it with the users of the failed save.
+		for _, id := range ids {
+			if err := s.UpdateInboundsUsers(tx, []uint{id}); err != nil {
+				logger.Error("failed to restore the users of inbound ", id, ": ", err)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		logger.Error("failed to restore the users of the inbounds: ", err)
+	}
+}
+
 func (s *InboundService) RestartInbounds(tx *gorm.DB, ids []uint) error {
 	box := corePtr.GetInstance()
 	if box == nil {

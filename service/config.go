@@ -388,6 +388,10 @@ func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initU
 	// Set when the config object changed. The restart waits for the commit, or
 	// a later rollback leaves the core running a config that was never saved.
 	var restartWith json.RawMessage
+	// Ids of the inbounds that were given new users inside the transaction.
+	// A rollback does not reach the core, so when the save does not commit
+	// they have to be set back to the users that are stored.
+	var pushedUsers []uint
 
 	db := database.GetDB()
 	tx := db.Begin()
@@ -396,14 +400,17 @@ func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initU
 		// transaction while gin tells the operator the save failed.
 		if r := recover(); r != nil {
 			tx.Rollback()
+			s.InboundService.RestoreInboundsUsers(pushedUsers)
 			panic(r)
 		}
 		if err != nil {
 			tx.Rollback()
+			s.InboundService.RestoreInboundsUsers(pushedUsers)
 			return
 		}
 		if cErr := tx.Commit().Error; cErr != nil {
 			logger.Error("failed to commit config save: ", cErr)
+			s.InboundService.RestoreInboundsUsers(pushedUsers)
 			return
 		}
 		if restartWith != nil {
@@ -431,6 +438,7 @@ func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initU
 		inboundIds, err = s.ClientService.Save(tx, act, data, hostname)
 		if err == nil && len(inboundIds) > 0 {
 			objs = append(objs, "inbounds")
+			pushedUsers = inboundIds
 			err = s.InboundService.UpdateInboundsUsers(tx, inboundIds)
 			if err != nil {
 				return nil, common.NewErrorf("failed to update users for inbounds: %v", err)
