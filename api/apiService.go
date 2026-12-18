@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"net/http"
 	"runtime"
 	"strconv"
 	"time"
@@ -313,7 +314,16 @@ func (a *ApiService) postActions(c *gin.Context) (string, json.RawMessage, error
 	return string(data["action"]), data["data"], nil
 }
 
+// maxLoginBody bounds the login form: a user name and a password fit in it
+// many times over.
+const maxLoginBody = 64 << 10
+
 func (a *ApiService) Login(c *gin.Context) {
+	// This is the only body the panel parses before a session exists, and
+	// FormValue consumes the whole of it ahead of the lockout check. Left
+	// alone, a multipart form is unbounded: its values pile up in memory and
+	// a file part is written to a temp file without any size limit.
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxLoginBody)
 	remoteIP := getRemoteIp(c)
 	loginUser, err := a.UserService.Login(c.Request.FormValue("user"), c.Request.FormValue("pass"), remoteIP)
 	if err != nil {

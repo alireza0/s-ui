@@ -2,6 +2,7 @@ package api
 
 import (
 	"crypto/tls"
+	"io"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
@@ -192,5 +193,66 @@ func TestSameOriginAllowsReads(t *testing.T) {
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusForbidden {
 		t.Error("a GET was rejected by the same-origin guard")
+	}
+}
+
+// Anyone who can reach the panel can post a login form, so the handler stops
+// reading it at maxLoginBody in every encoding. Each case hides working
+// credentials beyond that point: if they log in, the body was read too far.
+func TestLoginBodyIsLimited(t *testing.T) {
+	srv := httptest.NewServer(loginEngine(t))
+	defer srv.Close()
+
+	login := func(t *testing.T, contentType string, body string) string {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPost, srv.URL+"/api/login", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", contentType)
+		req.Header.Set("Origin", srv.URL)
+		resp, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatalf("login request: %v", err)
+		}
+		defer resp.Body.Close()
+		answer, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(answer)
+	}
+
+	padding := strings.Repeat("A", maxLoginBody)
+	credentials := "--b\r\nContent-Disposition: form-data; name=\"user\"\r\n\r\nadmin\r\n" +
+		"--b\r\nContent-Disposition: form-data; name=\"pass\"\r\n\r\nadmin\r\n--b--\r\n"
+
+	testCases := []struct {
+		name        string
+		contentType string
+		body        string
+	}{
+		{"urlencoded", "application/x-www-form-urlencoded",
+			"x=" + padding + "&user=admin&pass=admin"},
+		{"multipart value", "multipart/form-data; boundary=b",
+			"--b\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\n" + padding + "\r\n" + credentials},
+		{"multipart file", "multipart/form-data; boundary=b",
+			"--b\r\nContent-Disposition: form-data; name=\"x\"; filename=\"x\"\r\n\r\n" + padding + "\r\n" + credentials},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if answer := login(t, tc.contentType, tc.body); !strings.Contains(answer, `"success":false`) {
+				t.Errorf("credentials beyond the first %d bytes were accepted: %s", maxLoginBody, answer)
+			}
+		})
+	}
+
+	// A login of normal size must still work. It also resets the failures the
+	// cases above recorded for this address, so that they do not accumulate
+	// towards the lockout shared by every test in the package, and it shows
+	// that those refusals were not the lockout answering.
+	if answer := login(t, "application/x-www-form-urlencoded", "user=admin&pass=admin"); !strings.Contains(answer, `"success":true`) {
+		t.Errorf("a login of normal size was refused: %s", answer)
 	}
 }
