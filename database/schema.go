@@ -1,6 +1,8 @@
 package database
 
 import (
+	"reflect"
+
 	"github.com/alireza0/s-ui/database/model"
 
 	"gorm.io/gorm"
@@ -57,5 +59,21 @@ func copyRows[T any](src, dst *gorm.DB) error {
 	if len(rows) == 0 {
 		return nil
 	}
-	return dst.Save(rows).Error
+	// The rows go in as column values rather than as structs. Handed a struct,
+	// Create cannot tell a zero value from a field nobody set and writes the
+	// column default instead, so a disabled inbound (enable false, default
+	// true) was enabled in every backup and a restore brought it back up.
+	stmt := &gorm.Statement{DB: dst}
+	if err := stmt.Parse(new(T)); err != nil {
+		return err
+	}
+	values := make([]map[string]any, len(rows))
+	for i := range rows {
+		row := reflect.ValueOf(&rows[i]).Elem()
+		values[i] = make(map[string]any, len(stmt.Schema.DBNames))
+		for _, column := range stmt.Schema.DBNames {
+			values[i][column], _ = stmt.Schema.FieldsByDBName[column].ValueOf(dst.Statement.Context, row)
+		}
+	}
+	return dst.Table(stmt.Schema.Table).Create(values).Error
 }

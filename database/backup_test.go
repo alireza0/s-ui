@@ -100,6 +100,39 @@ func TestBackupCarriesEveryTable(t *testing.T) {
 	}
 }
 
+// The enable column defaults to true and gorm's Create puts a column default
+// where a struct holds the zero value, so a disabled inbound was written to the
+// backup as enabled and the core started it again after a restore.
+func TestBackupKeepsDisabledInboundsDisabled(t *testing.T) {
+	if err := InitDB(filepath.Join(t.TempDir(), "test.db")); err != nil {
+		t.Fatal(err)
+	}
+	for _, tag := range []string{"in-on", "in-off"} {
+		if err := db.Create(&model.Inbound{Type: "mixed", Tag: tag, Enable: true}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Model(&model.Inbound{}).Where("tag = ?", "in-off").Update("enable", false).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	contents, err := GetDb("")
+	if err != nil {
+		t.Fatalf("GetDb: %v", err)
+	}
+	restored := openBackup(t, contents)
+
+	for tag, want := range map[string]bool{"in-on": true, "in-off": false} {
+		var inbound model.Inbound
+		if err := restored.Where("tag = ?", tag).First(&inbound).Error; err != nil {
+			t.Fatalf("reading %s from the backup: %v", tag, err)
+		}
+		if inbound.Enable != want {
+			t.Errorf("inbound %q: enable is %v in the backup, %v in the live database", tag, inbound.Enable, want)
+		}
+	}
+}
+
 // exclude must skip exactly the named tables and nothing else.
 func TestBackupExcludesOnlyWhatWasAsked(t *testing.T) {
 	if err := InitDB(filepath.Join(t.TempDir(), "test.db")); err != nil {
