@@ -46,3 +46,32 @@ func TestVmessUnpaddedLink(t *testing.T) {
 		t.Errorf("got %v", *out)
 	}
 }
+
+// Only a true value of allowInsecure may switch verification off, as in the URL
+// links; false, 0 or "" must leave the node verified like a link without it.
+func TestVmessAllowInsecureValue(t *testing.T) {
+	cases := map[string]bool{
+		``:                         false,
+		`,"allowInsecure":false`:   false,
+		`,"allowInsecure":0`:       false,
+		`,"allowInsecure":"0"`:     false,
+		`,"allowInsecure":"false"`: false,
+		`,"allowInsecure":""`:      false,
+		`,"allowInsecure":null`:    false,
+		`,"allowInsecure":true`:    true,
+		`,"allowInsecure":1`:       true,
+		`,"allowInsecure":"1"`:     true,
+		`,"allowInsecure":"true"`:  true,
+	}
+	for field, want := range cases {
+		payload := base64.StdEncoding.EncodeToString([]byte(`{"v":"2","ps":"vm","add":"1.2.3.4","port":"443","id":"b831381d-6324-4d53-ad4f-8cda48b30811","net":"tcp","tls":"tls"` + field + `}`))
+		out, _, err := GetOutbound("vmess://"+payload, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tls := (*out)["tls"].(map[string]interface{})
+		if insecure, _ := tls["insecure"].(bool); insecure != want {
+			t.Errorf("%q produced insecure=%v", field, insecure)
+		}
+	}
+}

@@ -138,7 +138,16 @@ func vmess(data string, i int) (*map[string]interface{}, string, error) {
 		tls["enabled"] = true
 		tls_sni, _ := dataJson["sni"].(string)
 		tls_alpn, _ := dataJson["alpn"].(string)
-		_, tls_insecure := dataJson["allowInsecure"]
+		// Read the value, not the presence of the key: false, 0 and "" keep verification on
+		tls_insecure := false
+		switch allow_insecure := dataJson["allowInsecure"].(type) {
+		case bool:
+			tls_insecure = allow_insecure
+		case float64:
+			tls_insecure = allow_insecure == 1
+		case string:
+			tls_insecure = allow_insecure == "1" || allow_insecure == "true"
+		}
 		tls_pin, _ := dataJson["pcs"].(string)
 		tls_fp, _ := dataJson["fp"].(string)
 		if len(tls_sni) > 0 {
