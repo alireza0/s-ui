@@ -97,9 +97,9 @@ func (t *SessionTracker) loadOrCreateCounter(obj map[string]Counter, name string
 	return counter
 }
 
-// newSession registers the session and returns the counter slices to hand to
-// the counting conn: index 0 is the session's own counter, the rest are the
-// aggregates GetStats drains.
+// newSession builds the session, leaving it to enter to register it, and
+// returns the counter slices to hand to the counting conn: index 0 is the
+// session's own counter, the rest are the aggregates GetStats drains.
 func (t *SessionTracker) newSession(metadata adapter.InboundContext, matchedRule adapter.Rule, matchOutbound adapter.Outbound, network string) (*Session, []*atomic.Int64, []*atomic.Int64) {
 	// The router fills RouteRule and RouteOutbound in just before it calls the
 	// trackers, so both are reused rather than formatted a second time: a rule's
@@ -136,8 +136,6 @@ func (t *SessionTracker) newSession(metadata adapter.InboundContext, matchedRule
 
 	t.access.Lock()
 	defer t.access.Unlock()
-	t.nextID++
-	session.ID = t.nextID
 	if session.Inbound != "" {
 		counter := t.loadOrCreateCounter(t.inbounds, session.Inbound)
 		readCounter = append(readCounter, counter.read)
@@ -153,8 +151,19 @@ func (t *SessionTracker) newSession(metadata adapter.InboundContext, matchedRule
 		readCounter = append(readCounter, counter.read)
 		writeCounter = append(writeCounter, counter.write)
 	}
-	t.sessions[session.ID] = session
 	return session, readCounter, writeCounter
+}
+
+// enter makes a session visible and closable in one locked step. Were it in
+// the map before its closer is set, takeSessions could remove it without
+// closing it, and nothing that closes sessions later would find it again.
+func (t *SessionTracker) enter(session *Session, closer io.Closer) {
+	t.access.Lock()
+	defer t.access.Unlock()
+	t.nextID++
+	session.ID = t.nextID
+	session.closer = closer
+	t.sessions[session.ID] = session
 }
 
 func (t *SessionTracker) leave(session *Session) {
@@ -170,7 +179,7 @@ func (t *SessionTracker) RoutedConnection(ctx context.Context, conn net.Conn, me
 		tracker:      t,
 		session:      session,
 	}
-	session.closer = tracked
+	t.enter(session, tracked)
 	return tracked
 }
 
@@ -181,7 +190,7 @@ func (t *SessionTracker) RoutedPacketConnection(ctx context.Context, conn N.Pack
 		tracker:    t,
 		session:    session,
 	}
-	session.closer = tracked
+	t.enter(session, tracked)
 	return tracked
 }
 
@@ -266,9 +275,7 @@ func (t *SessionTracker) takeSessions(match func(*Session) bool) []io.Closer {
 			continue
 		}
 		delete(t.sessions, id)
-		if session.closer != nil {
-			closers = append(closers, session.closer)
-		}
+		closers = append(closers, session.closer)
 	}
 	t.access.Unlock()
 

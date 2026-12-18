@@ -2,6 +2,8 @@ package core
 
 import (
 	"net"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -212,5 +214,65 @@ func TestSessionTrackerCloseDoesNotWaitForStuckConn(t *testing.T) {
 	}
 	if _, err := stuck.Read(make([]byte, 1)); err == nil {
 		t.Fatal("expected the stuck connection to be closed in the end")
+	}
+}
+
+// closeRecorder stands in for a connection and records only that Close ran.
+type closeRecorder struct {
+	net.Conn
+	closed atomic.Bool
+}
+
+func (c *closeRecorder) Close() error {
+	c.closed.Store(true)
+	return nil
+}
+
+// Whatever a sweep removes from the tracker it must also close, even a session
+// being opened while the sweep runs: removed but left open, it is beyond every
+// later disconnect, disable or delete, and the user keeps that connection.
+func TestSessionTrackerClosesSessionsOpenedDuringSweep(t *testing.T) {
+	tracker := NewSessionTracker()
+	metadata := adapter.InboundContext{Inbound: "in", User: "alice"}
+	outbound := &testOutbound{tag: "direct"}
+
+	stop := make(chan struct{})
+	var sweeping sync.WaitGroup
+	sweeping.Go(func() {
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				tracker.CloseByUser("alice")
+			}
+		}
+	})
+	var opening sync.WaitGroup
+	conns := make([][]*closeRecorder, 4)
+	for i := range conns {
+		opening.Go(func() {
+			for range 5000 {
+				conn := &closeRecorder{}
+				tracker.RoutedConnection(t.Context(), conn, metadata, nil, outbound)
+				conns[i] = append(conns[i], conn)
+			}
+		})
+	}
+	opening.Wait()
+	close(stop)
+	sweeping.Wait()
+	tracker.CloseByUser("alice")
+
+	open := 0
+	for _, opened := range conns {
+		for _, conn := range opened {
+			if !conn.closed.Load() {
+				open++
+			}
+		}
+	}
+	if open != 0 {
+		t.Fatalf("%d connections were dropped by the tracker without being closed", open)
 	}
 }
