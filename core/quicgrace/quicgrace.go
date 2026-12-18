@@ -26,6 +26,7 @@ import (
 	"crypto/tls"
 	"io"
 	"net"
+	"strconv"
 	"sync"
 
 	"github.com/alireza0/s-ui/core/usersession"
@@ -47,8 +48,8 @@ import (
 type Options struct {
 	DisableVersionNegotiationPackets bool
 	StatelessReset                   bool
-	// Sessions, when set, records every accepted connection so one can be
-	// closed by its client address.
+	// Sessions, when set, records every accepted connection so the session
+	// of a single client can be closed.
 	Sessions *Sessions
 }
 
@@ -170,13 +171,13 @@ func (l *listener) Accept(ctx context.Context) (*quic.Conn, error) {
 	}
 	l.conns[conn] = struct{}{}
 	l.mu.Unlock()
-	l.sessions.add(conn)
+	key := l.sessions.add(conn)
 	go func() {
 		<-conn.Context().Done()
 		l.mu.Lock()
 		delete(l.conns, conn)
 		l.mu.Unlock()
-		l.sessions.remove(conn)
+		l.sessions.remove(key)
 	}()
 	return conn, nil
 }
@@ -201,77 +202,99 @@ func (l *listener) Close() error {
 }
 
 // Sessions holds the live QUIC connections of one inbound, across every
-// listener it opens.
+// listener it opens. Every connection gets a key that no other one of the
+// inbound ever has.
 type Sessions struct {
 	mu    sync.Mutex
-	conns map[*quic.Conn]struct{}
+	last  uint64
+	conns map[string]*quic.Conn
 }
 
 func NewSessions() *Sessions {
-	return &Sessions{conns: make(map[*quic.Conn]struct{})}
+	return &Sessions{conns: make(map[string]*quic.Conn)}
 }
 
-func (s *Sessions) add(conn *quic.Conn) {
+func (s *Sessions) add(conn *quic.Conn) string {
+	if s == nil {
+		return ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.last++
+	key := strconv.FormatUint(s.last, 10)
+	s.conns[key] = conn
+	return key
+}
+
+func (s *Sessions) remove(key string) {
 	if s == nil {
 		return
 	}
 	s.mu.Lock()
-	s.conns[conn] = struct{}{}
+	delete(s.conns, key)
 	s.mu.Unlock()
 }
 
-func (s *Sessions) remove(conn *quic.Conn) {
-	if s == nil {
-		return
-	}
+// Lookup resolves source, the client address sing-quic hands the inbound with
+// each stream, to the session that is there right now. It returns the key the
+// session goes by in the inbound's usersession.Registry and a closer for it.
+// Key and closer belong to the connection, not to the address, because the
+// address does not last: the server takes a client's new address from any
+// packet it can decrypt, and a hysteria2 client with port hopping changes
+// port every few seconds. The registry used to go by the address, and only
+// heard of a new one with the next stream. A session that had moved since its
+// last stream was therefore missed when its user was removed, and kept being
+// served from its new port.
+//
+// found is false when there is no session at source, or more than one. Such a
+// stream cannot be attributed to a session that could be cut later, so the
+// inbound must refuse it.
+func (s *Sessions) Lookup(source M.Socksaddr) (key string, closer io.Closer, found bool) {
 	s.mu.Lock()
-	delete(s.conns, conn)
-	s.mu.Unlock()
+	defer s.mu.Unlock()
+	for id, conn := range s.conns {
+		if M.SocksaddrFromNet(conn.RemoteAddr()).Unwrap() != source {
+			continue
+		}
+		if found {
+			return "", nil, false
+		}
+		key, found = id, true
+	}
+	if !found {
+		return "", nil, false
+	}
+	return key, &sessionCloser{sessions: s, key: key}, true
 }
 
-// Closer returns a closer for the session of the client at source, in the
-// form sing-quic reports it to the inbound. The address is matched when the
-// closer runs, not now: a hysteria2 client with port hopping moves its
-// session to a new port every few seconds. Finding none, it reports
-// usersession.ErrNotClosed so the registry mutes the address instead.
-func (s *Sessions) Closer(source string) io.Closer {
-	return &sessionCloser{sessions: s, source: source}
-}
-
+// sessionCloser closes a single session by its key, whatever address its
+// client has reached meanwhile. It reports usersession.ErrNotClosed when the
+// session has already ended.
 type sessionCloser struct {
 	sessions *Sessions
-	source   string
+	key      string
 }
 
 var _ usersession.Session = (*sessionCloser)(nil)
 
-func (c *sessionCloser) find() []*quic.Conn {
+func (c *sessionCloser) find() *quic.Conn {
 	c.sessions.mu.Lock()
 	defer c.sessions.mu.Unlock()
-	var matched []*quic.Conn
-	for conn := range c.sessions.conns {
-		if M.SocksaddrFromNet(conn.RemoteAddr()).Unwrap().String() == c.source {
-			matched = append(matched, conn)
-		}
-	}
-	return matched
+	return c.sessions.conns[c.key]
 }
 
 func (c *sessionCloser) Close() error {
-	matched := c.find()
-	if len(matched) == 0 {
+	conn := c.find()
+	if conn == nil {
 		return usersession.ErrNotClosed
 	}
-	for _, conn := range matched {
-		_ = conn.CloseWithError(0, "")
-	}
-	return nil
+	return conn.CloseWithError(0, "")
 }
 
-// Alive reports whether a session of the client at source is still connected.
-// A QUIC session ends without the inbound hearing of it, so nothing untracks
-// the source; the registry asks here instead, and keeps the source while the
-// answer is yes, whenever the session last opened a connection.
+// Alive reports whether the session is still connected. A QUIC session ends
+// without the inbound hearing of it, so nothing untracks its key; the registry
+// asks here instead, and keeps the key while the answer is yes, whenever the
+// session last opened a connection.
 func (c *sessionCloser) Alive() bool {
-	return len(c.find()) > 0
+	return c.find() != nil
 }

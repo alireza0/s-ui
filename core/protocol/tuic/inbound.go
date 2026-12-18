@@ -114,7 +114,8 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 }
 
 func (h *Inbound) NewConnectionEx(ctx context.Context, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
-	if !h.sessions.Allowed(source.String()) {
+	session, closer, found := h.quic.Lookup(source)
+	if !found || !h.sessions.Allowed(session) {
 		usersession.Reject(conn, onClose)
 		return
 	}
@@ -131,8 +132,8 @@ func (h *Inbound) NewConnectionEx(ctx context.Context, conn net.Conn, source M.S
 	h.logger.InfoContext(ctx, "inbound connection from ", metadata.Source)
 	if userName, _ := auth.UserFromContext[string](ctx); userName != "" {
 		metadata.User = userName
-		h.sessions.Bind(userName, source.String())
-		h.sessions.Track(source.String(), h.quic.Closer(source.String()))
+		h.sessions.Bind(userName, session)
+		h.sessions.Track(session, closer)
 		h.logger.InfoContext(ctx, "[", userName, "] inbound connection to ", metadata.Destination)
 	} else {
 		h.logger.InfoContext(ctx, "inbound connection to ", metadata.Destination)
@@ -141,7 +142,8 @@ func (h *Inbound) NewConnectionEx(ctx context.Context, conn net.Conn, source M.S
 }
 
 func (h *Inbound) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
-	if !h.sessions.Allowed(source.String()) {
+	session, closer, found := h.quic.Lookup(source)
+	if !found || !h.sessions.Allowed(session) {
 		usersession.Reject(conn, onClose)
 		return
 	}
@@ -158,8 +160,8 @@ func (h *Inbound) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, 
 	h.logger.InfoContext(ctx, "inbound packet connection from ", metadata.Source)
 	if userName, _ := auth.UserFromContext[string](ctx); userName != "" {
 		metadata.User = userName
-		h.sessions.Bind(userName, source.String())
-		h.sessions.Track(source.String(), h.quic.Closer(source.String()))
+		h.sessions.Bind(userName, session)
+		h.sessions.Track(session, closer)
 		h.logger.InfoContext(ctx, "[", userName, "] inbound packet connection to ", metadata.Destination)
 	} else {
 		h.logger.InfoContext(ctx, "inbound packet connection to ", metadata.Destination)

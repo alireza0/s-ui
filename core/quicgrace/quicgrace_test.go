@@ -10,8 +10,10 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"errors"
+	"io"
 	"math/big"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -130,40 +132,235 @@ func TestClosingTellsTheClient(t *testing.T) {
 	}
 }
 
-// A session closer closes the session of the client at its address, leaves
-// the listener serving, and reports a miss so the registry can mute instead.
+// A session closer closes the session of the client that was found at its
+// address, leaves the listener serving, and reports a miss so the registry
+// can mute instead.
 func TestSessionCloserClosesOneClient(t *testing.T) {
 	sessions := NewSessions()
 	_, client := connect(t, func(pc net.PacketConn) (qtls.Listener, error) {
 		return Wrap(serverTLS(t), Options{Sessions: sessions}).(qtls.ServerConfig).Listen(pc, &quic.Config{})
 	}, 12*time.Second)
 
-	if err := sessions.Closer("127.0.0.1:1").Close(); !errors.Is(err, usersession.ErrNotClosed) {
-		t.Fatalf("closer for an unknown address: got %v, want ErrNotClosed", err)
+	if _, _, found := sessions.Lookup(M.ParseSocksaddr("127.0.0.1:1")); found {
+		t.Fatal("found a session at an unknown address")
 	}
 	if err := closedWithin(client, 200*time.Millisecond); err != nil {
 		t.Fatalf("a miss must not touch other sessions, client got %v", err)
 	}
 
 	// The client is bound to an unspecified address; the server sees loopback.
-	source := M.SocksaddrFrom(M.ParseAddr("127.0.0.1"), M.SocksaddrFromNet(client.LocalAddr()).Port).String()
-	closer := sessions.Closer(source).(usersession.Session)
-	if !closer.Alive() || sessions.Closer("127.0.0.1:1").(usersession.Session).Alive() {
-		t.Fatal("want the client's address reported alive and an unknown one not")
+	source := M.SocksaddrFrom(M.ParseAddr("127.0.0.1"), M.SocksaddrFromNet(client.LocalAddr()).Port)
+	_, closer, found := sessions.Lookup(source)
+	if !found {
+		t.Fatal("no session at the client's address")
+	}
+	if !closer.(usersession.Session).Alive() {
+		t.Fatal("the client's session is not reported alive")
 	}
 	if err := closer.Close(); err != nil {
-		t.Fatalf("closer for the client's address: %v", err)
+		t.Fatalf("closer for the client's session: %v", err)
 	}
 	if err := closedWithin(client, time.Second); !isRemoteClose(err) {
 		t.Fatalf("client got %v, want a remote application close at once", err)
 	}
 	// A closed session leaves Sessions a moment later, and only then may the
 	// registry forget its address.
-	for deadline := time.Now().Add(time.Second); closer.Alive(); time.Sleep(10 * time.Millisecond) {
+	for deadline := time.Now().Add(time.Second); closer.(usersession.Session).Alive(); time.Sleep(10 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatal("session still reported alive a second after it was closed")
 		}
 	}
+	for deadline := time.Now().Add(5 * time.Second); !errors.Is(closer.Close(), usersession.ErrNotClosed); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("closer for a session that is gone: want ErrNotClosed")
+		}
+	}
+}
+
+// hopConn is a client socket that can be swapped for another while a session
+// is live on it, as happens with hysteria2 port hopping or a NAT rebinding.
+type hopConn struct {
+	net.PacketConn
+	access sync.Mutex
+}
+
+func (c *hopConn) current() net.PacketConn {
+	c.access.Lock()
+	defer c.access.Unlock()
+	return c.PacketConn
+}
+
+func (c *hopConn) hop(t *testing.T) {
+	t.Helper()
+	socket, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.access.Lock()
+	old := c.PacketConn
+	c.PacketConn = socket
+	c.access.Unlock()
+	_ = old.Close()
+}
+
+func (c *hopConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	for {
+		socket := c.current()
+		n, addr, err := socket.ReadFrom(p)
+		if err == nil || socket == c.current() {
+			return n, addr, err
+		}
+	}
+}
+
+func (c *hopConn) WriteTo(p []byte, addr net.Addr) (int, error) { return c.current().WriteTo(p, addr) }
+func (c *hopConn) LocalAddr() net.Addr                          { return c.current().LocalAddr() }
+func (c *hopConn) Close() error                                 { return c.current().Close() }
+
+// serve listens with the options sing-quic's services use and accepts every
+// connection that comes in.
+func serve(t *testing.T, sessions *Sessions) net.Addr {
+	t.Helper()
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := Wrap(serverTLS(t), Options{Sessions: sessions}).(qtls.ServerConfig).Listen(pc, &quic.Config{DisablePathManager: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	go func() {
+		for {
+			if _, err := listener.Accept(context.Background()); err != nil {
+				return
+			}
+		}
+	}()
+	return pc.LocalAddr()
+}
+
+func dialFrom(t *testing.T, socket net.PacketConn, server net.Addr) *quic.Conn {
+	t.Helper()
+	transport := &quic.Transport{Conn: socket}
+	t.Cleanup(func() { _ = transport.Close() })
+	return dialThrough(t, transport, server)
+}
+
+func dialThrough(t *testing.T, transport *quic.Transport, server net.Addr) *quic.Conn {
+	t.Helper()
+	client, err := transport.Dial(context.Background(), server,
+		&tls.Config{InsecureSkipVerify: true, NextProtos: []string{"quicgrace"}}, &quic.Config{MaxIdleTimeout: 12 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.CloseWithError(0, "") })
+	return client
+}
+
+// lookup waits for the server to have exactly one session at the socket's
+// address, which is what the inbound sees when a stream arrives from there.
+func lookup(t *testing.T, sessions *Sessions, socket net.PacketConn) (string, io.Closer) {
+	t.Helper()
+	source := M.SocksaddrFromNet(socket.LocalAddr()).Unwrap()
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if key, closer, found := sessions.Lookup(source); found {
+			return key, closer
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("server never had one session at %s", source)
+		}
+	}
+}
+
+// move puts the client on a new port and has it send a packet from there, as
+// a keepalive would.
+func move(t *testing.T, socket *hopConn, client *quic.Conn) {
+	t.Helper()
+	socket.hop(t)
+	stream, err := client.OpenUniStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = stream.Write([]byte("moved")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A session keeps its key and its closer when the client moves to another
+// address, and a second session arriving at the address it left gets a key of
+// its own. The inbound looks the session up when a stream is opened and runs
+// the closer when the user is removed. Both used to go by the address, so a
+// session that had moved between the two was never closed.
+func TestSessionKeyAndCloserFollowTheClient(t *testing.T) {
+	sessions := NewSessions()
+	server := serve(t, sessions)
+
+	first, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	left := first.LocalAddr().(*net.UDPAddr)
+	socket := &hopConn{PacketConn: first}
+	client := dialFrom(t, socket, server)
+	key, closer := lookup(t, sessions, socket)
+
+	move(t, socket, client)
+	if moved, _ := lookup(t, sessions, socket); moved != key {
+		t.Fatalf("the session is %q at its new address, was %q", moved, key)
+	}
+
+	// Another session from the address the first one has left.
+	second, err := net.ListenPacket("udp", left.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := dialFrom(t, second, server)
+	otherKey, _ := lookup(t, sessions, second)
+	if otherKey == key {
+		t.Fatalf("two sessions share the key %q", key)
+	}
+
+	if err := closer.Close(); err != nil {
+		t.Fatalf("closer for a session that has moved: %v", err)
+	}
+	if err := closedWithin(client, time.Second); !isRemoteClose(err) {
+		t.Fatalf("client got %v, want a remote application close at once", err)
+	}
+	if err := closedWithin(other, 200*time.Millisecond); err != nil {
+		t.Fatalf("the session now at the old address must not be touched, its client got %v", err)
+	}
+}
+
+// The address a stream comes with cannot tell two sessions at that address
+// apart, so Lookup finds neither of them.
+func TestLookupRefusesSharedAddress(t *testing.T) {
+	sessions := NewSessions()
+	server := serve(t, sessions)
+
+	socket, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport := &quic.Transport{Conn: socket}
+	t.Cleanup(func() { _ = transport.Close() })
+	first := dialThrough(t, transport, server)
+	lookup(t, sessions, socket)
+	dialThrough(t, transport, server)
+
+	source := M.SocksaddrFromNet(socket.LocalAddr()).Unwrap()
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if _, _, found := sessions.Lookup(source); !found {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("found one session at an address that two share")
+		}
+	}
+
+	// Once it is alone again, the remaining session is found.
+	_ = first.CloseWithError(0, "")
+	lookup(t, sessions, socket)
 }
 
 // Obfuscation must survive Wrap. Before sing-box 1.14.7 sing-quic applied it as

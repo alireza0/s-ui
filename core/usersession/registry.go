@@ -37,8 +37,8 @@ const (
 	// so a disconnect became a lockout of up to blockTimeout (#1271).
 	kickMuteWindow = 30 * time.Second
 	// How often a new source triggers a sweep of the idle ones. The QUIC
-	// inbounds never Untrack, and every port hop or NAT rebind is a new
-	// source, so without it the map only shrinks on a user change (#1294).
+	// inbounds never Untrack, and each of their sessions is a new source, so
+	// without it the map only shrinks on a user change (#1294).
 	sweepInterval = time.Minute
 	// The most that closing sessions may cost the caller. Sessions are closed
 	// during a save, while the panel holds its database transaction, and by
@@ -65,7 +65,7 @@ type Session interface {
 }
 
 // ErrNotClosed is returned by a closer that found nothing to close, such as a
-// QUIC session that has moved to another address. The address is then muted
+// QUIC session that is over by the time it runs. The source is then muted
 // instead, as it would be without a closer.
 var ErrNotClosed = E.New("session not found")
 
@@ -116,9 +116,11 @@ type block struct {
 	kick bool
 }
 
-// Registry maps a client address to the user it authenticated as. One instance
-// per inbound. A session that consists of one connection is filed under a key
-// from NewKey rather than under its address.
+// Registry maps a session to the user it authenticated as. One instance per
+// inbound. The name of a session is its client address, with two exceptions: a
+// session that consists of one connection is filed under a key from NewKey,
+// and a client of a QUIC inbound, which can change address while its session
+// lives, is named by the key quicgrace assigns to the connection.
 type Registry struct {
 	access  sync.Mutex
 	sources map[string]*entry
