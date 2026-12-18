@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"os"
+	"sync"
 	"sync/atomic"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -42,6 +43,10 @@ type Inbound struct {
 	// users holds the currently enabled users, each with its position in the
 	// list. UpdateUsers replaces it wholesale while connections read it.
 	users atomic.Pointer[map[option.SnellUser]int]
+	// sessions holds the client connections the service has not finished
+	// reading requests from, see CloseUserSessions.
+	sessionAccess sync.Mutex
+	sessions      map[*session]struct{}
 }
 
 // multiUserService is implemented by the v5 and v6 multi-user services. They
@@ -58,6 +63,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		router:  uot.NewRouter(router, logger),
 		logger:  logger,
 	}
+	inbound.sessions = make(map[*session]struct{})
 	inbound.storeUsers(options.Users)
 	var err error
 	switch options.Version {
@@ -133,11 +139,26 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	if err != nil {
 		return err
 	}
+	// The scope runs its cleanups last to first, so the listener closes before
+	// this. An inbound that was removed, or rebuilt because its users could not
+	// be swapped in place, would otherwise go on serving a reused connection.
+	scope.Add(func() error {
+		h.closeSessions(func(string) bool {
+			return true
+		})
+		return nil
+	})
 	scope.Add(h.listener.Close)
 	return nil
 }
 
 func (h *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
+	// Untracking on return is not too early: the service does not return
+	// while it reuses the connection. Where it returns at once, the request
+	// owns the connection, and closing its routed connection closes this one.
+	tracked := h.trackSession(conn)
+	defer h.untrackSession(tracked)
+	ctx = context.WithValue(ctx, (*sessionKey)(nil), tracked)
 	err := h.service.NewConnection(adapter.WithContext(ctx, &metadata), conn, metadata.Source, onClose)
 	if err != nil {
 		N.CloseOnHandshakeFailure(conn, onClose, err)
@@ -194,6 +215,7 @@ func (h *Inbound) newConnection(ctx context.Context, conn net.Conn, metadata ada
 		} else {
 			metadata.User = user
 		}
+		h.bindSession(ctx, metadata.User)
 		h.logger.InfoContext(ctx, "[", user, "] inbound connection to ", metadata.Destination)
 	} else {
 		h.logger.InfoContext(ctx, "inbound connection to ", metadata.Destination)
