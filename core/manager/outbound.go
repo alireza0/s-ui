@@ -276,11 +276,27 @@ func (m *OutboundManager) checkDependencies(outbound adapter.Outbound) error {
 	})
 }
 
+// construct turns a panic inside a sing-box outbound constructor into an
+// error. Some option values are not validated by sing-box before it uses them
+// (a REALITY short id longer than eight bytes is one), and outbound options
+// can arrive from a provider's list. A panic during service start is
+// recovered by nobody, so one stored outbound of that kind took s-ui down on
+// every start. Reported as an error that carries the tag, it merely keeps the
+// core stopped, as any other outbound that cannot be built does.
+func (m *OutboundManager) construct(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, outboundType string, options any) (outbound adapter.Outbound, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = E.New("create outbound[", tag, "]: ", r)
+		}
+	}()
+	return m.registry.CreateOutbound(ctx, router, logger, tag, outboundType, options)
+}
+
 func (m *OutboundManager) Create(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, outboundType string, options any) error {
 	if tag == "" {
 		return os.ErrInvalid
 	}
-	outbound, err := m.registry.CreateOutbound(ctx, router, logger, tag, outboundType, options)
+	outbound, err := m.construct(ctx, router, logger, tag, outboundType, options)
 	if err != nil {
 		return err
 	}
@@ -351,7 +367,7 @@ func (m *OutboundManager) Replace(ctx context.Context, router adapter.Router, lo
 	if !found {
 		return os.ErrInvalid
 	}
-	outbound, err := m.registry.CreateOutbound(ctx, router, logger, tag, outboundType, options)
+	outbound, err := m.construct(ctx, router, logger, tag, outboundType, options)
 	if err != nil {
 		return err
 	}
