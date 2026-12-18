@@ -2,7 +2,6 @@ package api
 
 import (
 	"net/http"
-	"strings"
 
 	"github.com/alireza0/s-ui/middleware"
 	"github.com/alireza0/s-ui/util/common"
@@ -24,8 +23,11 @@ func NewAPIHandler(g *gin.RouterGroup, a2 *APIv2Handler) {
 
 func (a *APIHandler) initRouter(g *gin.RouterGroup) {
 	g.Use(func(c *gin.Context) {
-		path := c.Request.URL.Path
-		if !strings.HasSuffix(path, "login") && !strings.HasSuffix(path, "logout") {
+		// Nothing but POST login and GET logout goes without a session. The
+		// route parameters are what the handlers dispatch on; the suffix
+		// test on the path that stood here also waved through every action
+		// name that merely ended in "login" or "logout".
+		if c.Param("postAction") != "login" && c.Param("getAction") != "logout" {
 			checkLogin(c)
 		}
 	})

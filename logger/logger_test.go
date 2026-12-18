@@ -167,6 +167,28 @@ func TestBackendEntryStaysOnOneLine(t *testing.T) {
 	}
 }
 
+// A cap on the number of entries bounds nothing while one entry can be of any
+// size: a megabyte-long line quoted from a request used to sit in the buffer
+// until 10240 later lines had displaced it.
+func TestBufferEntryIsBounded(t *testing.T) {
+	InitLogger(logging.ERROR)
+	resetBuffer()
+
+	Info("short line")
+	Info(strings.Repeat("A", 1<<20))
+
+	lines := GetLogs(2, "debug")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 lines, got %d", len(lines))
+	}
+	if len(lines[0]) > maxBufferedLog+64 {
+		t.Errorf("a %d-byte line was buffered as %d bytes, want about %d", 1<<20, len(lines[0]), maxBufferedLog)
+	}
+	if !strings.HasSuffix(lines[1], "short line") {
+		t.Errorf("a short line must be kept as it is, got %q", lines[1])
+	}
+}
+
 func resetBuffer() {
 	bufferMu.Lock()
 	logBuffer = nil

@@ -20,6 +20,11 @@ type logEntry struct {
 	log   string
 }
 
+// maxBufferedLog is the most bytes one entry of logBuffer may hold. The
+// buffer only counts entries, and a line can carry text of any length taken
+// from a request, a proxy peer or a remote server's answer.
+const maxBufferedLog = 4096
+
 var (
 	logger *logging.Logger
 
@@ -152,6 +157,11 @@ func Errorf(format string, args ...interface{}) {
 func addToBuffer(level string, newLog string) {
 	t := time.Now()
 	logLevel, _ := logging.LogLevel(level)
+	if len(newLog) > maxBufferedLog {
+		// The concatenation makes a new string. Slicing alone would share
+		// the memory of the whole line and keep it alive with the entry.
+		newLog = strings.ToValidUTF8(newLog[:maxBufferedLog], "") + "..."
+	}
 
 	bufferMu.Lock()
 	defer bufferMu.Unlock()

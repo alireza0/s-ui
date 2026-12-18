@@ -143,3 +143,38 @@ func TestAntiProbingUnauthenticatedAPI(t *testing.T) {
 		t.Errorf("plain GET /api/clients unauthenticated: body leaks data: %q", body)
 	}
 }
+
+// Only the login and logout actions themselves are served without a session.
+// The exemption used to be a suffix test on the path, so any action name
+// ending in "login" or "logout" reached the handlers unauthenticated, and the
+// "unknown action" answer, which quotes the whole name, reached the log.
+func TestAntiProbingLoginExemptionIsExact(t *testing.T) {
+	srv := httptest.NewServer(loginEngine(t))
+	defer srv.Close()
+
+	noFollow := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+	for _, probe := range []struct{ method, action string }{
+		{http.MethodGet, "xlogin"},
+		{http.MethodGet, "xlogout"},
+		{http.MethodGet, "login"},
+		{http.MethodPost, "xlogin"},
+		{http.MethodPost, "xlogout"},
+		{http.MethodPost, "logout"},
+	} {
+		req, err := http.NewRequest(probe.method, srv.URL+"/api/"+probe.action, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Origin", srv.URL) // without it a POST is refused by the same-origin check first
+		resp, err := noFollow.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusTemporaryRedirect {
+			t.Errorf("%s /api/%s unauthenticated: status %d, want 307", probe.method, probe.action, resp.StatusCode)
+		}
+	}
+}
