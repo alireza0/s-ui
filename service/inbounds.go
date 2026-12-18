@@ -3,11 +3,13 @@ package service
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
 	"strings"
 
+	"github.com/alireza0/s-ui/core"
 	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/database/model"
 	"github.com/alireza0/s-ui/logger"
@@ -156,9 +158,12 @@ func (s *InboundService) Save(tx *gorm.DB, act string, data json.RawMessage, ini
 					return err
 				}
 
-				err = corePtr.AddInbound(inboundConfig)
-				if err != nil {
-					return err
+				// An edited inbound with no enabled client left is not put back into the core
+				if act == "new" || !s.missingUsers(inbound.Type, inboundConfig) {
+					err = corePtr.AddInbound(inboundConfig)
+					if err != nil {
+						return err
+					}
 				}
 			}
 		}
@@ -258,9 +263,36 @@ func (s *InboundService) GetAllConfig(db *gorm.DB) ([]json.RawMessage, error) {
 		if err != nil {
 			return nil, err
 		}
+		if s.missingUsers(inbound.Type, inboundJson) {
+			continue
+		}
 		inboundsJson = append(inboundsJson, inboundJson)
 	}
 	return inboundsJson, nil
+}
+
+// missingUsers tells whether the core is going to reject this inbound for an
+// empty user list, which is the case for naive and ShadowTLS v3 once every
+// client assigned to them is disabled. Nobody can use such an inbound, so it
+// is kept out of the core: passing it on makes the call fail, and makes a
+// core start fail for all the other inbounds as well.
+func (s *InboundService) missingUsers(inboundType string, inboundJson []byte) bool {
+	if inboundType != "naive" && inboundType != "shadowtls" {
+		return false
+	}
+	var inbound struct {
+		Tag     string            `json:"tag"`
+		Version int               `json:"version"`
+		Users   []json.RawMessage `json:"users"`
+	}
+	if json.Unmarshal(inboundJson, &inbound) != nil || len(inbound.Users) > 0 {
+		return false
+	}
+	if inboundType == "shadowtls" && inbound.Version != 3 {
+		return false
+	}
+	logger.Warning("inbound ", inbound.Tag, " has no enabled client, leaving it out of the core")
+	return true
 }
 
 func (s *InboundService) hasUser(inboundType string) bool {
@@ -494,53 +526,64 @@ func (s *InboundService) UpdateInboundsUsers(tx *gorm.DB, ids []uint) error {
 	if box == nil {
 		return nil
 	}
+	// Every inbound is tried even when one fails. The deplete and reset jobs
+	// have already committed the client change and never come back to it, so
+	// stopping here would keep disabled clients on the remaining inbounds.
+	var errs []error
 	for _, inbound := range inbounds {
 		if !inbound.Enable {
 			err = corePtr.RemoveInbound(inbound.Tag)
 			if err != nil && err != os.ErrInvalid {
-				return err
+				errs = append(errs, common.NewErrorf("inbound %s: %v", inbound.Tag, err))
+				continue
 			}
 			// The listener is gone, but connections it already accepted are not
 			box.SessionTracker().CloseByInbound(inbound.Tag)
 			continue
 		}
-		inboundConfig, err := inbound.MarshalJSON()
-		if err != nil {
-			return err
-		}
-		inboundConfig, err = s.addUsers(tx, inboundConfig, inbound.Id, inbound.Type)
-		if err != nil {
-			return err
-		}
-
-		handled, err := corePtr.UpdateInboundUsers(inboundConfig)
-		if err != nil {
-			return err
-		}
-		if handled {
-			// Disconnect only users no longer enabled on this inbound
-			keep, err := s.enabledClientNames(tx, inbound.Id)
-			if err != nil {
-				return err
-			}
-			closed := box.SessionTracker().CloseByInboundUsers(inbound.Tag, keep)
-			cut := corePtr.CloseInboundUserSessions(inbound.Tag, keep)
-			logger.Debug("updated users of inbound ", inbound.Tag, " in place, closed ", closed, " stale connections and ", cut, " sessions")
-			continue
-		}
-
-		// Fallback: full restart for protocols without in-place user updates
-		err = corePtr.RemoveInbound(inbound.Tag)
-		if err != nil && err != os.ErrInvalid {
-			return err
-		}
-		box.SessionTracker().CloseByInbound(inbound.Tag)
-		err = corePtr.AddInbound(inboundConfig)
-		if err != nil {
-			return err
+		if err := s.updateInboundUsers(tx, box, inbound); err != nil {
+			errs = append(errs, common.NewErrorf("inbound %s: %v", inbound.Tag, err))
 		}
 	}
-	return nil
+	return errors.Join(errs...)
+}
+
+func (s *InboundService) updateInboundUsers(tx *gorm.DB, box *core.Box, inbound *model.Inbound) error {
+	inboundConfig, err := inbound.MarshalJSON()
+	if err != nil {
+		return err
+	}
+	inboundConfig, err = s.addUsers(tx, inboundConfig, inbound.Id, inbound.Type)
+	if err != nil {
+		return err
+	}
+
+	handled, err := corePtr.UpdateInboundUsers(inboundConfig)
+	if err != nil {
+		return err
+	}
+	if handled {
+		// Disconnect only users no longer enabled on this inbound
+		keep, err := s.enabledClientNames(tx, inbound.Id)
+		if err != nil {
+			return err
+		}
+		closed := box.SessionTracker().CloseByInboundUsers(inbound.Tag, keep)
+		cut := corePtr.CloseInboundUserSessions(inbound.Tag, keep)
+		logger.Debug("updated users of inbound ", inbound.Tag, " in place, closed ", closed, " stale connections and ", cut, " sessions")
+		return nil
+	}
+
+	// Fallback: full restart for protocols without in-place user updates
+	err = corePtr.RemoveInbound(inbound.Tag)
+	if err != nil && err != os.ErrInvalid {
+		return err
+	}
+	box.SessionTracker().CloseByInbound(inbound.Tag)
+	if s.missingUsers(inbound.Type, inboundConfig) {
+		return nil
+	}
+	return corePtr.AddInbound(inboundConfig)
 }
 
 // RestoreInboundsUsers puts the stored users back on the given inbounds. It is
@@ -596,6 +639,9 @@ func (s *InboundService) RestartInbounds(tx *gorm.DB, ids []uint) error {
 		inboundConfig, err = s.addUsers(tx, inboundConfig, inbound.Id, inbound.Type)
 		if err != nil {
 			return err
+		}
+		if s.missingUsers(inbound.Type, inboundConfig) {
+			continue
 		}
 		err = corePtr.AddInbound(inboundConfig)
 		if err != nil {
