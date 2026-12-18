@@ -2,6 +2,7 @@ package service
 
 import (
 	"encoding/json"
+	"sync"
 	"time"
 
 	"github.com/alireza0/s-ui/database"
@@ -197,7 +198,10 @@ func (s *UserService) CheckUser(username string, password string, remoteIP strin
 
 	if !util.IsHashedPassword(user.Password) {
 		if hashedPass, err := util.HashPassword(password); err == nil {
-			if err := db.Model(model.User{}).Where("id = ?", user.Id).Update("password", hashedPass).Error; err != nil {
+			// The upgrade replaces the value this login was checked against
+			// and no other: hashing is slow, the password may have been
+			// changed in the meantime, and the old one must not come back.
+			if err := db.Model(model.User{}).Where("id = ? AND password = ?", user.Id, user.Password).Update("password", hashedPass).Error; err != nil {
 				logger.Warning("unable to upgrade stored password", err)
 			} else {
 				user.Password = hashedPass
@@ -225,6 +229,10 @@ func (s *UserService) GetUsers() (*[]model.User, error) {
 	return &users, nil
 }
 
+// changePassMu serialises ChangePass: every call checks the old password
+// against what the call before it stored, not against a row read earlier.
+var changePassMu sync.Mutex
+
 // ChangePass rewrites the credentials of the logged-in user.
 //
 // It takes the username from the session rather than an id from the form. The
@@ -244,6 +252,13 @@ func (s *UserService) ChangePass(loginUser string, oldPass string, newUser strin
 		return common.NewError("password can not be empty")
 	}
 
+	// Reading the row and writing it are two bcrypt operations apart. Without
+	// the lock, a request that had read the row before another change was
+	// stored still saw the old password as correct, and went on to write its
+	// own credentials over the ones just saved.
+	changePassMu.Lock()
+	defer changePassMu.Unlock()
+
 	db := database.GetDB()
 	user := &model.User{}
 	err := db.Model(model.User{}).Where("username = ?", loginUser).First(user).Error
@@ -260,9 +275,21 @@ func (s *UserService) ChangePass(loginUser string, oldPass string, newUser strin
 	if warning := PasswordStrengthWarning(newPass); warning != "" {
 		logger.Warning("Weak password for user '", loginUser, "': ", warning)
 	}
-	user.Username = newUser
-	user.Password = hashedPass
-	return saveCredentials(user, loginUser)
+	// The CLI sets the credentials from another process, where the lock means
+	// nothing. The write is therefore also bound to the stored password that
+	// was checked, and it changes these two columns and no others.
+	return database.GetDB().Transaction(func(tx *gorm.DB) error {
+		res := tx.Model(model.User{}).
+			Where("id = ? AND password = ?", user.Id, user.Password).
+			Updates(map[string]interface{}{"username": newUser, "password": hashedPass})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return common.NewError("the credentials were changed meanwhile, please try again")
+		}
+		return tx.Exec("DELETE FROM sessions WHERE username = ? OR username NOT IN (SELECT username FROM users)", loginUser).Error
+	})
 }
 
 func (s *UserService) LoadTokens() ([]byte, error) {
