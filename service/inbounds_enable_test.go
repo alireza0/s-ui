@@ -85,6 +85,38 @@ func TestDisabledInboundIsLeftOutOfConfig(t *testing.T) {
 	}
 }
 
+// Only a new inbound reads a missing enable as on. An edit without it, which
+// is what the panel's dialog posts after a type change, used to switch a
+// disabled inbound back on.
+func TestEditWithoutEnableKeepsStoredFlag(t *testing.T) {
+	s := enableTestService(t)
+
+	saveInbound(t, s, "new", `{"type":"vless","tag":"off","enable":false,"listen":"::","listen_port":1080}`)
+	saveInbound(t, s, "new", `{"type":"vless","tag":"on","listen":"::","listen_port":1081}`)
+
+	var off, on uint
+	database.GetDB().Model(model.Inbound{}).Select("id").Where("tag = ?", "off").Scan(&off)
+	database.GetDB().Model(model.Inbound{}).Select("id").Where("tag = ?", "on").Scan(&on)
+
+	saveInbound(t, s, "edit", `{"id":`+itoa(off)+`,"type":"mixed","tag":"off","listen":"::","listen_port":1080}`)
+	if inboundEnabled(t, "off") {
+		t.Fatal("an edit without enable switched a disabled inbound on")
+	}
+	saveInbound(t, s, "edit", `{"id":`+itoa(on)+`,"type":"mixed","tag":"on","listen":"::","listen_port":1081}`)
+	if !inboundEnabled(t, "on") {
+		t.Fatal("an edit without enable switched an enabled inbound off")
+	}
+
+	saveInbound(t, s, "edit", `{"id":`+itoa(off)+`,"type":"mixed","tag":"off","enable":true,"listen":"::","listen_port":1080}`)
+	if !inboundEnabled(t, "off") {
+		t.Fatal("an edit with enable=true did not switch the inbound on")
+	}
+	saveInbound(t, s, "edit", `{"id":`+itoa(on)+`,"type":"mixed","tag":"on","enable":false,"listen":"::","listen_port":1081}`)
+	if inboundEnabled(t, "on") {
+		t.Fatal("an edit with enable=false did not switch the inbound off")
+	}
+}
+
 func TestInboundEnableRoundTrip(t *testing.T) {
 	var inbound model.Inbound
 	if err := inbound.UnmarshalJSON([]byte(`{"type":"mixed","tag":"t","enable":false,"listen_port":1}`)); err != nil {

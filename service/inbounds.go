@@ -169,6 +169,11 @@ func (s *InboundService) Save(tx *gorm.DB, act string, data json.RawMessage, ini
 				return err
 			}
 			oldTag = old.Tag
+			// An edit that says nothing about the switch keeps what is
+			// stored: a disabled inbound only comes on when asked to
+			if !inbound.EnableSet {
+				inbound.Enable = old.Enable
+			}
 		}
 
 		if corePtr.IsRunning() {

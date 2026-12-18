@@ -9,6 +9,8 @@ type Inbound struct {
 	Type   string `json:"type" form:"type"`
 	Tag    string `json:"tag" form:"tag" gorm:"unique"`
 	Enable bool   `json:"enable" form:"enable" gorm:"default:true"`
+	// EnableSet reports whether the decoded JSON gave the switch as a boolean
+	EnableSet bool `json:"-" form:"-" gorm:"-"`
 
 	// Foreign key to tls table
 	TlsId uint `json:"tls_id" form:"tls_id"`
@@ -35,10 +37,14 @@ func (i *Inbound) UnmarshalJSON(data []byte) error {
 	delete(raw, "type")
 	i.Tag, _ = raw["tag"].(string)
 	delete(raw, "tag")
-	// Absent means enabled, so callers that predate the switch keep working
+	// Absent means enabled when the inbound is new, so callers that predate
+	// the switch keep working. On an edit it means the switch was not
+	// touched: EnableSet tells the save to keep the stored value.
 	i.Enable = true
+	i.EnableSet = false
 	if val, exists := raw["enable"].(bool); exists {
 		i.Enable = val
+		i.EnableSet = true
 	}
 	delete(raw, "enable")
 
