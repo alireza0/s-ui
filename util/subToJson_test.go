@@ -3,10 +3,13 @@ package util
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/alireza0/s-ui/logger"
 	"github.com/op/go-logging"
@@ -85,5 +88,41 @@ func TestExternalLinkRefusesOversizedHeader(t *testing.T) {
 				t.Fatalf("got %d bytes, want %q", len(got), test.want)
 			}
 		})
+	}
+}
+
+// Regression: the external subscription of a client is downloaded in the middle
+// of answering that client's subscription. When the provider redirected to the
+// same subscription, s-ui asked itself, which asked the provider once more, and
+// a single GET grew into a chain of fetches that ran until memory was gone. A
+// request that comes in through a fetch has to join it, not start the next one.
+func TestGetExternalLinkDoesNotFetchThroughItself(t *testing.T) {
+	logger.InitLogger(logging.ERROR)
+	timeout := externalClient.Timeout
+	externalClient.Timeout = 500 * time.Millisecond
+	defer func() { externalClient.Timeout = timeout }()
+
+	var fetches atomic.Int32
+	var provider *httptest.Server
+	// Plays the subscription server: it cannot answer without asking the provider.
+	subscription := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, GetExternalLink(provider.URL))
+	}))
+	defer subscription.Close()
+	provider = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Without the guard this stops the loop, and the body gives it away.
+		if fetches.Add(1) > 3 {
+			_, _ = io.WriteString(w, "vless://looped")
+			return
+		}
+		http.Redirect(w, r, subscription.URL, http.StatusFound)
+	}))
+	defer provider.Close()
+
+	if data := GetExternalLink(provider.URL); data != "" {
+		t.Errorf("the fetch went through its own subscription and returned %q", data)
+	}
+	if n := fetches.Load(); n != 1 {
+		t.Errorf("provider fetched %d times for one request", n)
 	}
 }

@@ -15,6 +15,8 @@ import (
 
 	"github.com/alireza0/s-ui/logger"
 	"github.com/alireza0/s-ui/util/common"
+
+	"golang.org/x/sync/singleflight"
 )
 
 // maxExternalBody caps what an external subscription may return. The response
@@ -125,7 +127,23 @@ func getExternal(url string) (*http.Response, error) {
 	return externalClient.Do(request)
 }
 
+// externalFetches keeps a single fetch per URL in flight: a caller asking for a
+// URL that is already being fetched waits for that fetch and takes its result
+// rather than starting its own. The fetch happens in the middle of serving a
+// subscription and may lead straight back to it. A provider redirecting there
+// had s-ui call itself, and that call asked the provider again, every round
+// spawning the next while its handler sat in the timeout, subscriber long gone.
+// The nested request now joins the fetch that caused it; both finish as one.
+var externalFetches singleflight.Group
+
 func GetExternalLink(url string) string {
+	data, _, _ := externalFetches.Do(url, func() (interface{}, error) {
+		return fetchExternalLink(url), nil
+	})
+	return data.(string)
+}
+
+func fetchExternalLink(url string) string {
 	response, err := getExternal(url)
 	if err != nil {
 		logger.Warning("sub: Error making HTTP request:", err)
