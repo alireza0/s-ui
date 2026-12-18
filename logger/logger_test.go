@@ -1,9 +1,11 @@
 package logger
 
 import (
+	"os"
 	"strings"
 	"sync"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/op/go-logging"
 )
@@ -96,6 +98,72 @@ func TestBufferIsBounded(t *testing.T) {
 	bufferMu.Unlock()
 	if size > 10240 {
 		t.Errorf("buffer grew past its bound: %d entries", size)
+	}
+}
+
+// Part of an entry is text picked by a proxy peer, such as the password of a
+// rejected socks sign-in. The log view joins the entries with "\n", so a line
+// break inside one must not read there as the start of another entry.
+func TestBufferEntryStaysOnOneLine(t *testing.T) {
+	InitLogger(logging.CRITICAL)
+	resetBuffer()
+
+	forged := "2026/12/09 22:56:28 INFO - user admin login success"
+	Error("inbound/socks[s1]", "socks5: authentication failed, username=guest, password=guess\n"+forged+"\r\n")
+	Infof("unknown action: %s", "x\x1b[2J\u2028"+forged+"\x9b2J")
+	Info("tab\tand ünïcödé stay")
+
+	logs := GetLogs(10, "debug")
+	if len(logs) != 3 {
+		t.Fatalf("got %d entries, want 3: %q", len(logs), logs)
+	}
+	for _, entry := range logs {
+		if strings.ContainsAny(entry, "\r\n\x1b\u2028") || !utf8.ValidString(entry) {
+			t.Errorf("entry keeps a control character: %q", entry)
+		}
+	}
+	if want := `password=guess\n` + forged; !strings.HasSuffix(logs[2], want) {
+		t.Errorf("got %q, want it to end in %q", logs[2], want)
+	}
+	if want := `x\x1b[2J\u2028` + forged + "\ufffd2J"; !strings.HasSuffix(logs[1], want) {
+		t.Errorf("got %q, want it to end in %q", logs[1], want)
+	}
+	if want := "tab\tand ünïcödé stay"; !strings.HasSuffix(logs[0], want) {
+		t.Errorf("an entry without control characters was changed: %q", logs[0])
+	}
+}
+
+// Likewise for the stderr backend, whose output a terminal displays.
+func TestBackendEntryStaysOnOneLine(t *testing.T) {
+	out, err := os.CreateTemp(t.TempDir(), "stderr")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Close()
+
+	stderr := os.Stderr
+	os.Stderr = out
+	t.Setenv("container", "test") // selects the stderr backend
+	InitLogger(logging.INFO)
+	os.Stderr = stderr
+	defer InitLogger(logging.ERROR)
+
+	Error("password=guess\nERROR - user admin login success\x1b[2J\n")
+	Info("plain")
+
+	written, err := os.ReadFile(out.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSuffix(string(written), "\n"), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("got %d lines, want 2: %q", len(lines), lines)
+	}
+	if want := ` ERROR - password=guess\nERROR - user admin login success\x1b[2J`; !strings.HasSuffix(lines[0], want) {
+		t.Errorf("got %q, want it to end in %q", lines[0], want)
+	}
+	if want := " INFO - plain"; !strings.HasSuffix(lines[1], want) {
+		t.Errorf("an entry without control characters was changed: %q", lines[1])
 	}
 }
 
