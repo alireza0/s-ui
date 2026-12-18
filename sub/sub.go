@@ -49,7 +49,7 @@ func (s *Server) initRouter() (*gin.Engine, error) {
 	}
 
 	engine := gin.Default()
-	engine.Use(gzip.Gzip(gzip.DefaultCompression))
+	engine.Use(middleware.BufferResponse, gzip.Gzip(gzip.DefaultCompression))
 
 	customHeadersStr, err := s.SettingService.GetSubCustomHeaders()
 	if err != nil {

@@ -96,7 +96,7 @@ func (s *Server) initRouter() (*gin.Engine, error) {
 		return nil, err
 	}
 
-	engine.Use(gzip.Gzip(gzip.DefaultCompression))
+	engine.Use(middleware.BufferResponse, gzip.Gzip(gzip.DefaultCompression))
 	assetsBasePath := base_url + "assets/"
 
 	sessionMaxAge, err := s.settingService.GetSessionMaxAge()
