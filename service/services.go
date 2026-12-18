@@ -71,6 +71,13 @@ func (s *ServicesService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 			return err
 		}
 
+		if srv.Type == "api" {
+			err = ensureAPISecret(&srv)
+			if err != nil {
+				return err
+			}
+		}
+
 		if srv.TlsId > 0 {
 			err = tx.Model(model.Tls{}).Where("id = ?", srv.TlsId).Find(&srv.Tls).Error
 			if err != nil {
@@ -124,6 +131,24 @@ func (s *ServicesService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 		return common.NewErrorf("unknown action: %s", act)
 	}
 	return nil
+}
+
+// An api service whose secret is empty is served by sing-box without any
+// authentication, and the connections it lists carry each client's name, which
+// is that client's subscription id. So a service saved without a secret is
+// given a random one here; it is returned to the panel with the other options.
+func ensureAPISecret(srv *model.Service) error {
+	var options map[string]interface{}
+	err := json.Unmarshal(srv.Options, &options)
+	if err != nil {
+		return err
+	}
+	if secret, _ := options["secret"].(string); secret != "" {
+		return nil
+	}
+	options["secret"] = common.Random(32)
+	srv.Options, err = json.MarshalIndent(options, "", "  ")
+	return err
 }
 
 func (s *ServicesService) RestartServices(tx *gorm.DB, ids []uint) error {
