@@ -599,6 +599,8 @@ func (s *ClientService) ResetClients(tx *gorm.DB, dt int64) ([]uint, error) {
 	}
 	for _, client := range resetClients {
 		client.NextReset = dt + (int64(client.ResetDays) * 86400)
+		// Must be asked while Up and Down still hold the usage of the period.
+		reenable := resetReenables(client, dt)
 		client.TotalUp += client.Up
 		client.TotalDown += client.Down
 		client.Up = 0
@@ -610,7 +612,7 @@ func (s *ClientService) ResetClients(tx *gorm.DB, dt int64) ([]uint, error) {
 			Action:   "reset",
 			Obj:      clientNameJSON(client.Name),
 		})
-		if !client.Enable {
+		if reenable {
 			client.Enable = true
 			var clientInboundIds []uint
 			json.Unmarshal(client.Inbounds, &clientInboundIds)
@@ -638,34 +640,53 @@ func (s *ClientService) ResetClients(tx *gorm.DB, dt int64) ([]uint, error) {
 	return inboundIds, nil
 }
 
+// resetReenables tells whether resetting a client's traffic should also switch
+// it back on. A client can be disabled for three reasons: it used up its
+// volume, it passed its expiry, or the operator turned it off. Zeroing the
+// counters removes only the first reason, so the answer is yes only for a
+// disabled client that is over its volume and has not expired. The limits are
+// the ones DepleteClients applies. resetReenablesSQL states the same test for
+// a bulk query.
+func resetReenables(client *model.Client, dt int64) bool {
+	return !client.Enable && client.Volume > 0 && client.Up+client.Down > client.Volume &&
+		!(client.Expiry > 0 && client.Expiry < dt)
+}
+
+const resetReenablesSQL = "enable = false AND volume > 0 AND up + down > volume AND NOT (expiry > 0 AND expiry < ?)"
+
 // ResetAllClientsTraffic zeroes up/down for every client (accumulating into the
-// total counters) and re-enables all of them, in a single bulk update. Used by
-// the global periodic traffic reset. Returns the inbounds of the clients it
-// re-enabled, whose users the caller updates in the running core.
+// total counters) and, in the same bulk update, re-enables the clients that
+// were disabled because they exceeded their volume. Clients the operator
+// turned off and expired clients are left disabled. Used by the global periodic
+// traffic reset. Returns the inbounds of the clients it re-enabled, whose users
+// the caller updates in the running core.
 func (s *ClientService) ResetAllClientsTraffic() ([]uint, error) {
 	db := database.GetDB()
 	dt := time.Now().Unix()
 	var inboundIds []uint
 
 	err := db.Transaction(func(tx *gorm.DB) error {
-		var disabled []model.Client
-		if err := tx.Model(model.Client{}).Select("inbounds").Where("enable = false").Find(&disabled).Error; err != nil {
+		var reenabled []model.Client
+		if err := tx.Model(model.Client{}).Select("inbounds").Where(resetReenablesSQL, dt).Find(&reenabled).Error; err != nil {
 			return err
 		}
-		for _, client := range disabled {
+		for _, client := range reenabled {
 			var userInbounds []uint
 			json.Unmarshal(client.Inbounds, &userInbounds)
 			inboundIds = common.UnionUintArray(inboundIds, userInbounds)
 		}
 
+		// Every client to re-enable is over its volume and therefore has
+		// traffic, so this condition covers it. The CASE is evaluated against
+		// the counters the row held before this statement cleared them.
 		result := tx.Model(model.Client{}).
-			Where("(up + down) > 0 OR enable = false").
+			Where("(up + down) > 0").
 			UpdateColumns(map[string]interface{}{
 				"total_up":   gorm.Expr("total_up + up"),
 				"total_down": gorm.Expr("total_down + down"),
 				"up":         0,
 				"down":       0,
-				"enable":     true,
+				"enable":     gorm.Expr("CASE WHEN "+resetReenablesSQL+" THEN true ELSE enable END", dt),
 			})
 		if result.Error != nil {
 			return result.Error

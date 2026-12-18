@@ -299,3 +299,41 @@ func TestPeriodicResetReenablesAndAnnounces(t *testing.T) {
 		t.Errorf("LastUpdate = %d, want %d so the panel reloads", LastUpdate, now)
 	}
 }
+
+// Only a client that ran out of volume comes back at its periodic reset. One
+// the operator turned off, or one that has expired, stays disabled and out of
+// its inbounds, while its period still moves on like everyone else's.
+func TestPeriodicResetKeepsOthersDisabled(t *testing.T) {
+	db := clientTestDB(t)
+	s := &ClientService{}
+
+	const now = int64(1_000_000)
+	due := model.Client{Enable: true, AutoReset: true, ResetDays: 30, NextReset: now - 1, Inbounds: json.RawMessage(`[7]`)}
+	switchedOff, limited, expired := due, due, due
+	switchedOff.Name, switchedOff.Up = "switched-off", 200
+	limited.Name, limited.Volume, limited.Up = "switched-off-limited", 500, 200
+	expired.Name, expired.Volume, expired.Up, expired.Expiry = "expired", 100, 200, now-1
+	for _, c := range []*model.Client{&switchedOff, &limited, &expired} {
+		createClient(t, db, c)
+	}
+	if err := db.Model(model.Client{}).Where("1 = 1").Update("enable", false).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	ids, err := s.ResetClients(db, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ids) != 0 {
+		t.Errorf("no client was to be re-enabled, got inbounds %v to update", ids)
+	}
+	for _, c := range []*model.Client{&switchedOff, &limited, &expired} {
+		got := reload(t, db, c.Id)
+		if got.Enable {
+			t.Errorf("%s: re-enabled by the periodic reset", got.Name)
+		}
+		if got.Up != 0 || got.TotalUp != 200 || got.NextReset != now+30*86400 {
+			t.Errorf("%s: period not rolled forward: up=%d total_up=%d next_reset=%d", got.Name, got.Up, got.TotalUp, got.NextReset)
+		}
+	}
+}
