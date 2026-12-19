@@ -55,6 +55,13 @@ func (s *TlsService) Save(tx *gorm.DB, action string, data json.RawMessage, host
 			if err != nil {
 				return err
 			}
+			// Looked up ahead of any restart: a rollback undoes the database only,
+			// not an inbound the core is already running with the edited pair
+			var serviceIds []uint
+			err = tx.Model(model.Service{}).Where("tls_id = ?", tls.Id).Pluck("id", &serviceIds).Error
+			if err != nil {
+				return err
+			}
 			if len(inbounds) > 0 {
 				err = s.ClientService.UpdateLinksByInboundChange(tx, &inbounds, hostname, "")
 				if err != nil {
@@ -72,11 +79,6 @@ func (s *TlsService) Save(tx *gorm.DB, action string, data json.RawMessage, host
 				if err != nil {
 					return err
 				}
-			}
-			var serviceIds []uint
-			err = tx.Model(model.Service{}).Where("tls_id = ?", tls.Id).Scan(&serviceIds).Error
-			if err != nil {
-				return err
 			}
 			if len(serviceIds) > 0 {
 				err = s.ServicesService.RestartServices(tx, serviceIds)
