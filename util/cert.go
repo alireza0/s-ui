@@ -152,6 +152,9 @@ func CertSha256Hex(pemData string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// tlsPingTimeout bounds each of the connect and the handshake of GetTlsPing.
+var tlsPingTimeout = 10 * time.Second
+
 func GetTlsPing(domain string, port string) (any, error) {
 	if domain == "" {
 		return "", common.NewError("domain is empty")
@@ -160,7 +163,7 @@ func GetTlsPing(domain string, port string) (any, error) {
 		port = "443"
 	}
 
-	d := net.Dialer{Timeout: 10 * time.Second}
+	d := net.Dialer{Timeout: tlsPingTimeout}
 	tcpConn, err := d.Dial("tcp", net.JoinHostPort(domain, port))
 	if err != nil {
 		return "", common.NewErrorf("Failed to dial tcp: %s", err)
@@ -169,6 +172,10 @@ func GetTlsPing(domain string, port string) (any, error) {
 	// that handshakes but serves no usable certificate used to leak a socket
 	// per attempt.
 	defer tcpConn.Close()
+	// The dial timeout ends with the connect. A server that accepts and then
+	// says nothing held the handshake, the socket and the request for as long
+	// as it kept silent.
+	_ = tcpConn.SetDeadline(time.Now().Add(tlsPingTimeout))
 
 	tlsConn := utls.UClient(tcpConn, &utls.Config{
 		InsecureSkipVerify: true,

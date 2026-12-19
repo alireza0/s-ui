@@ -9,6 +9,7 @@ import (
 	"crypto/x509/pkix"
 	"math/big"
 	"net"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -96,5 +97,43 @@ func TestGetTlsPingReturnsTheLeafHash(t *testing.T) {
 func TestGetTlsPingRejectsAnEmptyDomain(t *testing.T) {
 	if _, err := GetTlsPing("", "443"); err == nil {
 		t.Error("an empty domain was accepted")
+	}
+}
+
+// A server that takes the connection and never answers the ClientHello used
+// to hold GetTlsPing, and the panel request behind it, for as long as it kept
+// quiet.
+func TestGetTlsPingGivesUpOnASilentServer(t *testing.T) {
+	previous := tlsPingTimeout
+	tlsPingTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { tlsPingTimeout = previous })
+
+	silent, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer silent.Close()
+	go func() {
+		for {
+			conn, err := silent.Accept()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+		}
+	}()
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := GetTlsPing("127.0.0.1", strconv.Itoa(silent.Addr().(*net.TCPAddr).Port))
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("a server that said nothing was taken for a TLS server")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("GetTlsPing is still waiting on a silent server")
 	}
 }
