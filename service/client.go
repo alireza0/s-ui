@@ -767,8 +767,22 @@ func (s *ClientService) findInboundsChanges(tx *gorm.DB, client *model.Client, f
 		return nil, err
 	}
 	if fillOmitted {
+		// These are the columns GetAll leaves out of the client list. A bulk edit
+		// posts list rows back, so any of them not restored here is saved as zero.
 		client.Links = oldClient.Links
 		client.Config = oldClient.Config
+		client.DelayStart = oldClient.DelayStart
+		client.AutoReset = oldClient.AutoReset
+		client.ResetDays = oldClient.ResetDays
+		client.NextReset = oldClient.NextReset
+		// The list also goes stale: zero counters are no reset request here, and
+		// an expiry the one-minute job has set since must not be lost. The bulk
+		// dialog can move an expiry but not remove one.
+		client.Up = oldClient.Up
+		client.Down = oldClient.Down
+		if client.Expiry == 0 {
+			client.Expiry = oldClient.Expiry
+		}
 	}
 	err = json.Unmarshal(oldClient.Inbounds, &oldInboundIds)
 	if err != nil {
