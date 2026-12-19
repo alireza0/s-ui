@@ -197,3 +197,127 @@ func TestOutboundEndpointShareTags(t *testing.T) {
 		}
 	})
 }
+
+// A rule whose inbound or auth_user names something that is not there is
+// valid for sing-box and matches nothing, so a rename that the rules did not
+// follow would take the object out of its restriction with no error anywhere.
+func TestRuleSelectorsBlockRename(t *testing.T) {
+	db := clientTestDB(t)
+	prev := corePtr
+	corePtr = core.NewCore()
+	t.Cleanup(func() { corePtr = prev })
+
+	settings := SettingService{}
+	setRules := func(t *testing.T, config string) {
+		t.Helper()
+		if err := settings.SetConfig(config); err != nil {
+			t.Fatal(err)
+		}
+	}
+	inbounds := InboundService{}
+	endpoints := EndpointService{}
+	clients := ClientService{}
+	for _, tag := range []string{"guest", "free"} {
+		data, _ := json.Marshal(map[string]any{"type": "mixed", "tag": tag, "listen": "127.0.0.1", "listen_port": 1080})
+		if err := inbounds.Save(db, "new", data, "", "localhost"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var guest model.Inbound
+	if err := db.Where("tag = ?", "guest").First(&guest).Error; err != nil {
+		t.Fatal(err)
+	}
+	wg := model.Endpoint{Type: "wireguard", Tag: "wg", Options: json.RawMessage(`{}`)}
+	if err := db.Create(&wg).Error; err != nil {
+		t.Fatal(err)
+	}
+	gina := createClient(t, db, &model.Client{Enable: true, Name: "gina"})
+
+	// Each save runs in a transaction of its own, the way ConfigService.Save
+	// wraps it, so that a refused one leaves nothing behind.
+	save := func(fn func(tx *gorm.DB) error) error {
+		return db.Transaction(fn)
+	}
+	renameInbound := func(tag string) error {
+		data, _ := json.Marshal(map[string]any{"id": guest.Id, "type": "mixed", "tag": tag, "listen": "127.0.0.1", "listen_port": 1080})
+		return save(func(tx *gorm.DB) error { return inbounds.Save(tx, "edit", data, "", "localhost") })
+	}
+	renameEndpoint := func(tag string) error {
+		data, _ := json.Marshal(map[string]any{"id": wg.Id, "type": "wireguard", "tag": tag})
+		return save(func(tx *gorm.DB) error { return endpoints.Save(tx, "edit", data) })
+	}
+	renameClient := func(act string, name string) error {
+		client := map[string]any{"id": gina.Id, "enable": true, "name": name, "inbounds": []uint{}, "links": []any{}, "config": map[string]any{}}
+		var data []byte
+		if act == "editbulk" {
+			data, _ = json.Marshal([]any{client})
+		} else {
+			data, _ = json.Marshal(client)
+		}
+		return save(func(tx *gorm.DB) error {
+			_, err := clients.Save(tx, act, data, "localhost")
+			return err
+		})
+	}
+	expectBlocked := func(t *testing.T, err error, want string) {
+		t.Helper()
+		if err == nil {
+			t.Fatal("a rename left its rule behind")
+		}
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("expected %q in %v", want, err)
+		}
+	}
+
+	setRules(t, `{
+		"route":{"rules":[
+			{"inbound":["guest","other"],"port":[25],"action":"reject"},
+			{"domain":["a.example"],"outbound":"direct"},
+			{"type":"logical","mode":"and","rules":[{"inbound":"guest"},{"auth_user":["gina"]}],"action":"reject"},
+			{"inbound":"wg","action":"reject"}
+		]},
+		"dns":{"rules":[
+			{"auth_user":"gina","action":"reject"},
+			{"inbound":["free","guest"],"action":"reject"}
+		]}
+	}`)
+	t.Run("rename selected inbound", func(t *testing.T) {
+		expectBlocked(t, renameInbound("guest-eu"), "inbound [guest] is selected by route.rules[0], route.rules[2], dns.rules[1]")
+	})
+	t.Run("rename selected endpoint", func(t *testing.T) {
+		expectBlocked(t, renameEndpoint("wg2"), "endpoint [wg] is selected by route.rules[3]")
+	})
+	t.Run("rename selected client", func(t *testing.T) {
+		expectBlocked(t, renameClient("edit", "gina-2"), "client [gina] is selected by route.rules[2], dns.rules[0]")
+		expectBlocked(t, renameClient("editbulk", "gina-2"), "add [gina-2] to the rule first")
+	})
+	t.Run("edit without rename", func(t *testing.T) {
+		if err := renameInbound("guest"); err != nil {
+			t.Fatalf("an edit keeping the tag was refused: %v", err)
+		}
+		if err := renameClient("edit", "gina"); err != nil {
+			t.Fatalf("an edit keeping the name was refused: %v", err)
+		}
+	})
+
+	// What the operator does instead: put the new name into the rules, then rename.
+	setRules(t, `{
+		"route":{"rules":[
+			{"inbound":["guest","guest-eu"],"port":[25],"action":"reject"},
+			{"type":"logical","mode":"and","rules":[{"inbound":["guest-eu","guest"]},{"auth_user":["gina","gina-2"]}],"action":"reject"},
+			{"inbound":["wg","wg2"],"action":"reject"}
+		]},
+		"dns":{"rules":[{"auth_user":["gina-2","gina"],"action":"reject"}]}
+	}`)
+	t.Run("rename once the rules list both names", func(t *testing.T) {
+		if err := renameInbound("guest-eu"); err != nil {
+			t.Fatalf("inbound: %v", err)
+		}
+		if err := renameEndpoint("wg2"); err != nil {
+			t.Fatalf("endpoint: %v", err)
+		}
+		if err := renameClient("edit", "gina-2"); err != nil {
+			t.Fatalf("client: %v", err)
+		}
+	})
+}

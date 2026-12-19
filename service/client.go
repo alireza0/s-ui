@@ -48,8 +48,9 @@ func (s *ClientService) GetAll() (*[]model.Client, error) {
 	return &clients, nil
 }
 
-// validateClientName rejects empty names and globally duplicate names,
-// then stores the trimmed name back on the client.
+// validateClientName rejects empty names, globally duplicate names and a
+// rename away from a name that a rule's auth_user still selects alone, then
+// stores the trimmed name back on the client.
 func (s *ClientService) validateClientName(tx *gorm.DB, client *model.Client) error {
 	name := strings.TrimSpace(client.Name)
 	if name == "" {
@@ -65,6 +66,17 @@ func (s *ClientService) validateClientName(tx *gorm.DB, client *model.Client) er
 	}
 	if count > 0 {
 		return common.NewErrorf("client name %q is already in use", name)
+	}
+	if client.Id != 0 {
+		// The core knows a client's connections by this name: it is their auth_user.
+		var oldName string
+		err := tx.Model(model.Client{}).Select("name").Where("id = ?", client.Id).Find(&oldName).Error
+		if err != nil {
+			return err
+		}
+		if err = checkRuleSelectors(tx, "client", "auth_user", oldName, name); err != nil {
+			return err
+		}
 	}
 	client.Name = name
 	return nil

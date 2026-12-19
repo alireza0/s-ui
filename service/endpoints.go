@@ -110,6 +110,11 @@ func (s *EndpointService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 				if err != nil {
 					return err
 				}
+				// Rules match an endpoint that listens through their inbound selector.
+				err = checkRuleSelectors(tx, "endpoint", "inbound", oldTag, endpoint.Tag)
+				if err != nil {
+					return err
+				}
 			}
 		}
 		if endpoint.Type == "warp" {

@@ -174,6 +174,10 @@ func (s *InboundService) Save(tx *gorm.DB, act string, data json.RawMessage, ini
 			if !inbound.EnableSet {
 				inbound.Enable = old.Enable
 			}
+			err = checkRuleSelectors(tx, "inbound", "inbound", oldTag, inbound.Tag)
+			if err != nil {
+				return err
+			}
 		}
 
 		if corePtr.IsRunning() {

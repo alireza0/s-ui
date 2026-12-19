@@ -13,6 +13,17 @@ import (
 	"gorm.io/gorm"
 )
 
+// storedConfig loads the base config that the core is built from, falling
+// back to the default one while the database has no row for it yet.
+func storedConfig(tx *gorm.DB) (string, error) {
+	var setting model.Setting
+	err := tx.Model(model.Setting{}).Where("key = ?", "config").First(&setting).Error
+	if database.IsNotFound(err) {
+		return defaultValueMap["config"], nil
+	}
+	return setting.Value, err
+}
+
 // routeReferences lists the places in the stored route config that send
 // traffic to tag, or that ask tag through preferred_by which destinations it
 // would take. sing-box refuses to build a box whose route rules name an
@@ -24,12 +35,8 @@ import (
 // the object they got then for as long as that core runs. The outbound of a
 // rule is not held: the router finds it by tag anew for each connection.
 func routeReferences(tx *gorm.DB, tag string) (refs []string, held bool, err error) {
-	var setting model.Setting
-	err = tx.Model(model.Setting{}).Where("key = ?", "config").First(&setting).Error
-	config := setting.Value
-	if database.IsNotFound(err) {
-		config = defaultValueMap["config"]
-	} else if err != nil {
+	config, err := storedConfig(tx)
+	if err != nil {
 		return nil, false, err
 	}
 	var parsed struct {
@@ -135,4 +142,77 @@ func checkTagUnused(tx *gorm.DB, other interface{}, kind string, tag string) err
 		return common.NewErrorf("tag [%s] is already used by an %s", tag, kind)
 	}
 	return nil
+}
+
+// checkRuleSelectors refuses a rename of an inbound, endpoint or client while
+// a route or DNS rule picks it out by the old name only. sing-box has no
+// objection to a rule that names an inbound or user it does not know: such a
+// rule simply never matches, so whatever it imposed on the object would be
+// dropped without a word. A rule that lists the new name as well goes on
+// matching after the rename.
+func checkRuleSelectors(tx *gorm.DB, kind string, selector string, oldName string, newName string) error {
+	if oldName == "" || oldName == newName {
+		return nil
+	}
+	config, err := storedConfig(tx)
+	if err != nil {
+		return err
+	}
+	type ruleList struct {
+		Rules []json.RawMessage `json:"rules"`
+	}
+	var parsed struct {
+		Route ruleList `json:"route"`
+		DNS   ruleList `json:"dns"`
+	}
+	if json.Unmarshal([]byte(config), &parsed) != nil {
+		// A config the panel cannot read is checked by sing-box itself.
+		return nil
+	}
+	var refs []string
+	for i, rule := range parsed.Route.Rules {
+		if selectsOnly(rule, selector, oldName, newName) {
+			refs = append(refs, "route.rules["+strconv.Itoa(i)+"]")
+		}
+	}
+	for i, rule := range parsed.DNS.Rules {
+		if selectsOnly(rule, selector, oldName, newName) {
+			refs = append(refs, "dns.rules["+strconv.Itoa(i)+"]")
+		}
+	}
+	if len(refs) == 0 {
+		return nil
+	}
+	return common.NewErrorf("%s [%s] is selected by %s; add [%s] to the rule first", kind, oldName, strings.Join(refs, ", "), newName)
+}
+
+// selectsOnly tells whether the selector list of a rule, or of any sub-rule
+// of a logical rule, holds oldName without newName beside it, which is the
+// case where the rename would leave the rule matching nothing.
+func selectsOnly(rawRule json.RawMessage, selector string, oldName string, newName string) bool {
+	var rule map[string]json.RawMessage
+	if json.Unmarshal(rawRule, &rule) != nil {
+		return false
+	}
+	// sing-box reads the selector as a list of names or as one bare name.
+	var names []string
+	if json.Unmarshal(rule[selector], &names) != nil {
+		var name string
+		if json.Unmarshal(rule[selector], &name) == nil {
+			names = []string{name}
+		}
+	}
+	if slices.Contains(names, oldName) && !slices.Contains(names, newName) {
+		return true
+	}
+	var subRules []json.RawMessage
+	if json.Unmarshal(rule["rules"], &subRules) != nil {
+		return false
+	}
+	for _, subRule := range subRules {
+		if selectsOnly(subRule, selector, oldName, newName) {
+			return true
+		}
+	}
+	return false
 }
