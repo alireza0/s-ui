@@ -88,6 +88,10 @@ func addSnellClientConfigIn(tx *gorm.DB) (int, error) {
 				continue
 			}
 		}
+		// JSON null is accepted by Unmarshal without error and makes the map nil.
+		if config == nil {
+			config = map[string]json.RawMessage{}
+		}
 		if _, exists := config["snell"]; exists {
 			continue
 		}

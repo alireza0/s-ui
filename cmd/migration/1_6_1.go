@@ -175,6 +175,10 @@ func inlineEndpointTls(tx *gorm.DB) (int, error) {
 				continue
 			}
 		}
+		// JSON null is accepted by Unmarshal without error and makes the map nil.
+		if options == nil {
+			options = make(map[string]json.RawMessage)
+		}
 		// An endpoint that already carries its own tls object was written after
 		// the change and keeps what it has.
 		if _, exists := options["tls"]; !exists && projected != nil {

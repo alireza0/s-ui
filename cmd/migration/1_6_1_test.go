@@ -458,3 +458,36 @@ func TestMigrateEndpointTlsReplayed(t *testing.T) {
 		t.Errorf("replaying the migration changed the endpoint:\n got %s\nwant %s", second.Options, first.Options)
 	}
 }
+
+// Endpoint options of JSON null unmarshal cleanly into a nil map, and putting
+// the tls object into that map panicked. Such an endpoint is migrated like one
+// with empty options: it gets its tls block and loses the reference.
+func TestMigrateEndpointTlsAcceptsNullOptions(t *testing.T) {
+	db := openEndpointTestDB(t)
+	if err := db.Create(&model.Tls{
+		Name:   "vpn",
+		Client: json.RawMessage(`{"enabled":true,"certificate_path":"/etc/ssl/ca.crt"}`),
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&legacyEndpoint{
+		Type:    "openvpn-client",
+		Tag:     "ovpn",
+		TlsId:   1,
+		Options: json.RawMessage(`null`),
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	if err := to1_6_1(db); err != nil {
+		t.Fatal(err)
+	}
+
+	tls, ok := endpointOptions(t, db, 1)["tls"].(map[string]any)
+	if !ok {
+		t.Fatal("no inline tls object")
+	}
+	if tls["certificate_path"] != "/etc/ssl/ca.crt" {
+		t.Errorf("certificate_path = %v", tls["certificate_path"])
+	}
+}

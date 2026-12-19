@@ -199,3 +199,24 @@ func TestAddSnellClientConfigWithoutClientsTable(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// A client config of JSON null unmarshals cleanly into a nil map, and adding
+// the snell entry to that map panicked. It counts as an empty config and the
+// client gets its Snell key like everyone else.
+func TestAddSnellClientConfigAcceptsNullConfig(t *testing.T) {
+	db := openSnellTestDB(t)
+
+	c := createTestClient(t, db, "nobody", `null`)
+
+	if err := addSnellClientConfig(db); err != nil {
+		t.Fatal(err)
+	}
+
+	config := clientConfig(t, db, c.Id)
+	if config["snell"]["name"] != c.Name {
+		t.Errorf("client with a null config got no snell credentials: %v", config)
+	}
+	if len(config) != 1 {
+		t.Errorf("config has %d protocols, want snell alone: %v", len(config), config)
+	}
+}

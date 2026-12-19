@@ -705,3 +705,30 @@ func TestRepairRuleSetHTTPClientsReplayed(t *testing.T) {
 		t.Errorf("replaying the repair changed the config:\n got %s\nwant %s", second, first)
 	}
 }
+
+// A config setting of JSON null unmarshals cleanly into a nil map, and the
+// write of certificate_providers into that map panicked. With no base config
+// to move a provider into, the inline one is left in its TLS config.
+func TestMigrateCertificateProvidersWithNullConfig(t *testing.T) {
+	db := openTestDB(t)
+	if err := db.Create(&model.Setting{Key: "config", Value: `null`}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&model.Tls{
+		Name:   "site",
+		Server: json.RawMessage(`{"enabled": true, "certificate_provider": {"type": "acme", "domain": ["example.com"]}}`),
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	if err := migrateCertificateProviders(db); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := rawConfig(t, db); got != "null" {
+		t.Errorf("the config was rewritten: %s", got)
+	}
+	if _, inline := tlsServer(t, db, 1)["certificate_provider"].(map[string]any); !inline {
+		t.Error("the inline provider was taken out of a TLS config with nowhere to move it to")
+	}
+}

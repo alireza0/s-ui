@@ -111,6 +111,9 @@ func ImportDB(file multipart.File) ([]string, error) {
 // other one is still working on.
 var importMu sync.Mutex
 
+// migrateDb is a variable so that a test can swap the migration for its own.
+var migrateDb = migration.MigrateDb
+
 func importDB(file multipart.File) ([]string, error) {
 	importMu.Lock()
 	defer importMu.Unlock()
@@ -189,21 +192,33 @@ func importDB(file multipart.File) ([]string, error) {
 		return nil, common.NewErrorf("Error moving db file: %v", err)
 	}
 
-	if err = migration.MigrateDb(); err != nil {
-		restoreFallback(dbPath, fallbackPath)
+	// The swap is done: the live pool is closed and s-ui.db is the upload. Any
+	// way out of here that does not keep the upload must bring the previous
+	// database back, and a panic is one of those ways: gin recovers it, so the
+	// panel would stay up answering "sql: database is closed" until a restart,
+	// and would then open the upload. Hence a defer and not a call per branch.
+	adopted := false
+	defer func() {
+		if !adopted {
+			// A pool InitDB opened on the upload must not stay on it while
+			// the previous database is moved back. Closing twice is harmless.
+			if sqlDB, e := db.DB(); e == nil {
+				_ = sqlDB.Close()
+			}
+			restoreFallback(dbPath, fallbackPath)
+		}
+	}()
+
+	if err = migrateDb(); err != nil {
 		return nil, common.NewErrorf("Error migrating db: %v", err)
 	}
 	if err = InitDB(dbPath); err != nil {
-		restoreFallback(dbPath, fallbackPath)
 		return nil, common.NewErrorf("Error initialising imported db: %v", err)
 	}
 	if _, err = stripImportedHostOptions(db); err != nil {
-		if sqlDB, e := db.DB(); e == nil {
-			_ = sqlDB.Close()
-		}
-		restoreFallback(dbPath, fallbackPath)
 		return nil, common.NewErrorf("Error checking imported db: %v", err)
 	}
+	adopted = true
 
 	logger.Info("database imported; previous database kept at ", fallbackPath)
 	return cleared, nil

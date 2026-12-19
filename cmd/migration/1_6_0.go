@@ -387,6 +387,11 @@ func hoistInlineCertificateProviders(tx *gorm.DB) (int, error) {
 		fmt.Printf("certificate providers: skipping, cannot parse config: %v\n", err)
 		return 0, nil
 	}
+	if root == nil {
+		// JSON null is accepted by Unmarshal without error and makes the map
+		// nil. That is no base config at all, the same as a missing setting.
+		return 0, nil
+	}
 
 	providers, takenTags, err := decodeCertificateProviders(root)
 	if err != nil {
