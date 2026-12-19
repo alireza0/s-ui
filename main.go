@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"log"
 	"os"
 	"os/signal"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/alireza0/s-ui/app"
 	"github.com/alireza0/s-ui/cmd"
+	"github.com/alireza0/s-ui/database"
 )
 
 func runApp() {
@@ -39,18 +41,38 @@ func runApp() {
 
 		switch sig {
 		case syscall.SIGHUP:
-			if err := app.RestartApp(); err != nil {
+			err := restartApp(app)
+			// A restored backup can hold settings this host cannot start
+			// with: a listen address it does not have, a port in use here.
+			// The database it replaced is put back and started instead.
+			if err != nil && database.RevertImport() {
+				log.Print("restart on the imported database failed: ", err)
+				err = restartApp(app)
+			}
+			if err != nil {
 				// Exit like a failed first start does, so the service manager
 				// reports the failure and its log carries the reason, instead
 				// of a process that runs without its web server.
 				app.Stop()
 				log.Fatal("restart failed: ", err)
 			}
+			database.ImportSettled()
 		default:
 			app.Stop()
 			return
 		}
 	}
+}
+
+// restartApp restarts the app, and returns a panic as an error: a stored path
+// gin cannot register a route under panics on start.
+func restartApp(a *app.APP) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("panic: %v", r)
+		}
+	}()
+	return a.RestartApp()
 }
 
 func main() {

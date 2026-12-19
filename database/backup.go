@@ -220,8 +220,60 @@ func importDB(file multipart.File) ([]string, error) {
 	}
 	adopted = true
 
+	importedMu.Lock()
+	importedFrom = fallbackPath
+	importedMu.Unlock()
 	logger.Info("database imported; previous database kept at ", fallbackPath)
 	return cleared, nil
+}
+
+// importedFrom is where the database an import replaced was kept, until the
+// app has come up on the import.
+var (
+	importedMu   sync.Mutex
+	importedFrom string
+)
+
+// RevertImport puts back the database the last import replaced, for an app
+// that could not start on the import, and reports whether there was one. A
+// backup from another server may name a listen address this host does not
+// have, or a port something else holds here; started on it, the panel exited,
+// and every start after that failed the same way until someone repaired the
+// database from a shell. The import that failed is kept beside it.
+func RevertImport() bool {
+	importedMu.Lock()
+	fallbackPath := importedFrom
+	importedFrom = ""
+	importedMu.Unlock()
+	if fallbackPath == "" {
+		return false
+	}
+	importMu.Lock()
+	defer importMu.Unlock()
+
+	dbPath := config.GetDBPath()
+	if sqlDB, e := db.DB(); e == nil {
+		_ = db.Exec("PRAGMA wal_checkpoint(TRUNCATE);").Error
+		_ = sqlDB.Close()
+	}
+	removeSidecars(dbPath)
+	failedPath := freeTimestampedPath(dbPath, "failed-import")
+	if err := os.Rename(dbPath, failedPath); err != nil {
+		logger.Error("unable to set the imported database aside: ", err)
+		reopen(dbPath)
+		return false
+	}
+	restoreFallback(dbPath, fallbackPath)
+	logger.Warning("the app did not start on the imported database; the previous one is back, the import is kept at ", failedPath)
+	return true
+}
+
+// ImportSettled forgets the database the last import replaced, once the app
+// has started on the import.
+func ImportSettled() {
+	importedMu.Lock()
+	importedFrom = ""
+	importedMu.Unlock()
 }
 
 // keepSessions replaces whatever sessions the database at path holds with the
@@ -270,7 +322,13 @@ func keepSessions(path string) error {
 // pre-import database, of which no other copy existed, with the first upload.
 // The caller must hold importMu.
 func freeFallbackPath(dbPath string) string {
-	base := fmt.Sprintf("%s.backup-%s", dbPath, time.Now().Format("20060102-150405"))
+	return freeTimestampedPath(dbPath, "backup")
+}
+
+// freeTimestampedPath is dbPath.<kind>-<time>, with -1, -2, ... appended
+// while something already sits there.
+func freeTimestampedPath(dbPath string, kind string) string {
+	base := fmt.Sprintf("%s.%s-%s", dbPath, kind, time.Now().Format("20060102-150405"))
 	path := base
 	for n := 1; ; n++ {
 		// Stop on any error, not only "not found": the rename that comes
