@@ -1,6 +1,6 @@
 {
   "log": {"level": "info"},
-  "dns": {"servers": [], "rules": []},
-  "route": {"rules": [{"action": "sniff"}, {"protocol": ["dns"], "action": "hijack-dns"}, {"action": "resolve"}, {"ip_is_private": true, "ip_cidr": ["100.64.0.0/10", "::ffff:100.64.0.0/106"], "action": "reject"}]},
+  "dns": {"servers": [{"tag": "local", "type": "local"}, {"tag": "public", "type": "https", "server": "1.1.1.1"}], "rules": [], "final": "public"},
+  "route": {"rules": [{"action": "sniff"}, {"protocol": ["dns"], "action": "hijack-dns"}, {"action": "resolve", "server": "local"}, {"ip_is_private": true, "ip_cidr": ["100.64.0.0/10", "::ffff:100.64.0.0/106"], "action": "reject"}], "default_domain_resolver": "local"},
   "experimental": {}
 }
