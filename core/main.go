@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync"
 
+	"github.com/alireza0/s-ui/database/model"
 	"github.com/alireza0/s-ui/util/common"
 
 	sb "github.com/sagernet/sing-box"
@@ -29,6 +30,10 @@ type Core struct {
 	// starting is the box of a start under way, and cancelStart ends it.
 	starting    *Box
 	cancelStart context.CancelCauseFunc
+	// Rows drained from instances that failed to start, waiting for the next
+	// DrainStats. Such an instance is never published, and its counters exist
+	// nowhere else once it is dropped.
+	orphanStats []model.Stats
 
 	// Carries the protocol registries. Built once in NewCore and never
 	// reassigned, so it needs no lock.
@@ -116,6 +121,16 @@ func (c *Core) Start(sbConfig []byte) error {
 
 	if err = instance.start(); err != nil {
 		_ = instance.Close()
+		// Failing is not the same as having served nobody. Inbounds come up in
+		// sequence and each one proxies from the moment it listens, so when a
+		// later one gives up -- on an ACME certificate that never arrives, for
+		// instance -- the earlier ones have carried client traffic already.
+		// Their counters are saved here; otherwise those bytes are billed to no
+		// one, again on every retry of the watchdog.
+		orphan := *instance.SessionTracker().GetStats()
+		c.mu.Lock()
+		c.orphanStats = append(c.orphanStats, orphan...)
+		c.mu.Unlock()
 		return startError(ctx, err)
 	}
 
@@ -126,8 +141,13 @@ func (c *Core) Start(sbConfig []byte) error {
 
 	if err = instance.finishStart(); err != nil {
 		// The box is visible by now, so it goes the way of a stopped one:
-		// taken back under the lock first, closed afterwards.
+		// taken back under the lock first, closed afterwards. What it counted
+		// since the last stats run is kept, as for a start that failed sooner.
 		_ = c.Stop()
+		orphan := *instance.SessionTracker().GetStats()
+		c.mu.Lock()
+		c.orphanStats = append(c.orphanStats, orphan...)
+		c.mu.Unlock()
 		return startError(ctx, err)
 	}
 	return nil
@@ -164,6 +184,24 @@ func (c *Core) CancelStart() {
 	}
 	cancel(errStartCancelled)
 	instance.connection.CloseAll()
+}
+
+// DrainStats hands out everything counted since it was last called, both by
+// the running instance and by instances that served clients from some inbounds
+// before their start failed. Like SessionTracker.GetStats it resets what it
+// reads, so the rows belong to the caller from then on. The core need not be
+// running: the leftovers of a failed start are owed precisely while it is down.
+func (c *Core) DrainStats() []model.Stats {
+	c.mu.Lock()
+	stats := c.orphanStats
+	c.orphanStats = nil
+	instance := c.instance
+	c.mu.Unlock()
+
+	if instance != nil && instance.SessionTracker() != nil {
+		stats = append(stats, *instance.SessionTracker().GetStats()...)
+	}
+	return stats
 }
 
 // Stop detaches the instance under the lock and closes it outside, since

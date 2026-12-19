@@ -1,10 +1,15 @@
 package service
 
 import (
+	"fmt"
 	"io"
 	"math"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"testing"
+	"time"
 
 	"github.com/alireza0/s-ui/core"
 	"github.com/alireza0/s-ui/database"
@@ -145,5 +150,113 @@ func TestStopCoreChargesTrafficSinceLastSave(t *testing.T) {
 	}
 	if got := reload(t, db, alice.Id); got.Up != 1000 {
 		t.Fatalf("expected the 1000 bytes alice sent before the stop to be charged, got %d", got.Up)
+	}
+}
+
+// Inbounds are started in sequence and each proxies from the moment it is up.
+// When a later one blocks on an ACME certificate and then fails the whole
+// start, the instance is dropped without ever having been the running core,
+// and the usage of the clients of the earlier inbounds is counted only in it.
+// The next stats run must still charge that usage; otherwise clients proxy
+// outside their quota for as long as the start keeps failing.
+func TestFailedStartChargesTrafficOfStartedInbounds(t *testing.T) {
+	lifecycleService(t)
+	db := database.GetDB()
+	alice := createClient(t, db, &model.Client{Enable: true, Name: "alice"})
+
+	listen := func() net.Listener {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return l
+	}
+	port := func(l net.Listener) int { return l.Addr().(*net.TCPAddr).Port }
+
+	// Stands in for the certificate authority: connections are accepted and
+	// left unanswered, then all dropped when outage is closed.
+	ca := listen()
+	defer ca.Close()
+	outage := make(chan struct{})
+	go func() {
+		for {
+			conn, err := ca.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				<-outage
+				conn.Close()
+			}()
+		}
+	}()
+
+	const size = 100000
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(make([]byte, size))
+	}))
+	defer site.Close()
+
+	free := listen()
+	proxyPort := port(free)
+	free.Close()
+	free = listen()
+	acmePort := port(free)
+	free.Close()
+	config := fmt.Sprintf(`{"log":{"level":"error"},"inbounds":[
+		{"type":"mixed","tag":"proxy","listen":"127.0.0.1","listen_port":%d,
+		 "users":[{"username":"alice","password":"alice-key"}]},
+		{"type":"mixed","tag":"with-acme","listen":"127.0.0.1","listen_port":%d,
+		 "tls":{"enabled":true,"server_name":"vpn.example","acme":{"domain":["vpn.example"],
+		 "email":"operator@vpn.example","data_directory":%q,"provider":"https://127.0.0.1:%d/dir"}}}]}`,
+		proxyPort, acmePort, t.TempDir(), port(ca))
+
+	started := make(chan error, 1)
+	go func() { started <- corePtr.Start([]byte(config)) }()
+	t.Cleanup(func() { _ = corePtr.Stop() })
+
+	// The second inbound is stuck on its certificate; alice fetches the file
+	// through the first one in the meantime.
+	proxy, _ := url.Parse(fmt.Sprintf("http://alice:alice-key@127.0.0.1:%d", proxyPort))
+	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxy), DisableKeepAlives: true}}
+	var downloaded int
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		response, err := client.Get(site.URL)
+		if err == nil {
+			body, _ := io.ReadAll(response.Body)
+			response.Body.Close()
+			downloaded = len(body)
+			break
+		}
+		select {
+		case err := <-started:
+			t.Fatalf("the start ended before the first inbound served anybody: %v", err)
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the first inbound does not serve while the second one starts: %v", err)
+		}
+	}
+	if downloaded != size {
+		t.Fatalf("expected to download %d bytes through the starting core, got %d", size, downloaded)
+	}
+
+	close(outage)
+	select {
+	case err := <-started:
+		if err == nil {
+			t.Fatal("expected the start to fail without a certificate")
+		}
+	case <-time.After(60 * time.Second):
+		t.Fatal("the start did not end")
+	}
+	if corePtr.IsRunning() {
+		t.Fatal("the core runs after a failed start")
+	}
+	if err := (&StatsService{}).SaveStats(false, 0); err != nil {
+		t.Fatalf("SaveStats: %v", err)
+	}
+	if got := reload(t, db, alice.Id); got.Down < size {
+		t.Fatalf("expected the %d bytes alice downloaded before the start failed to be charged, got %d", size, got.Down)
 	}
 }

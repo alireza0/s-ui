@@ -36,18 +36,12 @@ type StatsService struct {
 }
 
 func (s *StatsService) SaveStats(enableTraffic bool, bucketSeconds int64) error {
-	if corePtr == nil || !corePtr.IsRunning() {
+	if corePtr == nil {
 		return nil
 	}
-	box := corePtr.GetInstance()
-	if box == nil {
-		return nil
-	}
-	st := box.SessionTracker()
-	if st == nil {
-		return nil
-	}
-	return s.saveDrained(*st.GetStats(), enableTraffic, bucketSeconds)
+	// Not only when the core runs: a start that failed can have relayed client
+	// traffic first, and the core keeps those counters until they are collected.
+	return s.saveDrained(corePtr.DrainStats(), enableTraffic, bucketSeconds)
 }
 
 // saveStoppedStats charges the traffic a core instance counted after the last
