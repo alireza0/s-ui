@@ -3,6 +3,8 @@ package api
 import (
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
+	"net/http"
 	"sync"
 	"time"
 
@@ -50,7 +52,25 @@ func (a *APIv2Handler) initRouter(g *gin.RouterGroup) {
 }
 
 func (a *APIv2Handler) postHandler(c *gin.Context) {
+	// checkToken saw the token as soon as the headers were in, but the client
+	// alone decides when its body ends -- as late as the server's ReadTimeout.
+	// Take the whole form in first and only then look the token up, so that a
+	// request kept open cannot be finished on a token that has since been
+	// deleted or has expired.
+	_, err := c.MultipartForm()
 	username := a.findUsername(c)
+	if username == "" {
+		jsonMsg(c, "", common.NewError("invalid token"))
+		return
+	}
+	// A multipart body that fails to parse is answered here and goes no
+	// further. FormFile and PostForm in the actions would otherwise start a
+	// second parse where this one gave up, and block on the remaining body
+	// after the token has been looked up.
+	if err != nil && !errors.Is(err, http.ErrNotMultipart) {
+		jsonMsg(c, "", err)
+		return
+	}
 	action := c.Param("postAction")
 
 	switch action {

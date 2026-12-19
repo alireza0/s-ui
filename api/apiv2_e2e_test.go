@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -256,5 +257,91 @@ func TestAPIv2OverlappingReloadsDoNotRestoreDeletedToken(t *testing.T) {
 
 	if accepted() {
 		t.Error("a deleted token is accepted again after two overlapping reloads")
+	}
+}
+
+// revokeOnRead removes every token the first time somebody reads from it.
+type revokeOnRead struct {
+	io.Reader
+	a    *APIv2Handler
+	read bool
+}
+
+func (r *revokeOnRead) Read(p []byte) (int, error) {
+	if !r.read {
+		r.read = true
+		database.GetDB().Where("1 = 1").Delete(&model.Tokens{})
+		r.a.ReloadTokens()
+	}
+	return r.Reader.Read(p)
+}
+
+// The token API checks the token when the request headers arrive, while the
+// client chooses when the body is finished. A token deleted between the two
+// must not be accepted once the body is complete, and after that second check
+// no action may return to the body for more.
+func TestAPIv2TokenIsCheckedAgainAfterTheBody(t *testing.T) {
+	const (
+		urlencoded = "application/x-www-form-urlencoded"
+		multipart  = "multipart/form-data; boundary=B"
+		upload     = "--B\r\nContent-Disposition: form-data; name=\"db\"; filename=\"s-ui.db\"\r\n\r\nnot a database\r\n--B--\r\n"
+	)
+	// A leading part whose header cannot be parsed, padded beyond what the
+	// multipart reader buffers ahead, so that a second parse would start at
+	// the part behind it.
+	broken := "--B\r\nnot a header\r\n\r\n" + strings.Repeat("padding\r\n", 1024)
+
+	// The tokens disappear the moment a handler reads past `sent`. By then the
+	// request is behind checkToken, exactly as it is for a client that keeps
+	// the rest of its body to itself.
+	testCases := []struct {
+		name        string
+		action      string
+		contentType string
+		sent        string
+		held        string
+		wantRevoked bool
+	}{
+		{"form", "linkConvert", urlencoded, "", "link=not-a-link", true},
+		{"upload", "importdb", multipart, "", upload, true},
+		{"upload behind a part that does not parse", "importdb", multipart, broken, upload, false},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, validToken := apiv2TestServer(t)
+			engine := gin.New()
+			a := NewAPIv2Handler(engine.Group("/apiv2"))
+
+			post := func(body io.Reader) Msg {
+				t.Helper()
+				req := httptest.NewRequest(http.MethodPost, "/apiv2/"+tc.action, body)
+				req.Header.Set("Token", validToken)
+				req.Header.Set("Content-Type", tc.contentType)
+				w := httptest.NewRecorder()
+				engine.ServeHTTP(w, req)
+				var msg Msg
+				if err := json.Unmarshal(w.Body.Bytes(), &msg); err != nil {
+					t.Fatalf("decoding response %q: %v", w.Body.String(), err)
+				}
+				return msg
+			}
+
+			if msg := post(strings.NewReader(tc.held)); strings.Contains(msg.Msg, "invalid token") {
+				t.Fatalf("valid token refused: %q", msg.Msg)
+			}
+
+			held := &revokeOnRead{Reader: strings.NewReader(tc.held), a: a}
+			msg := post(io.MultiReader(strings.NewReader(tc.sent), held))
+			if msg.Success {
+				t.Errorf("request was carried out: %+v", msg)
+			}
+			if held.read != tc.wantRevoked {
+				t.Fatalf("rest of the body read = %v, want %v (msg: %q)", held.read, tc.wantRevoked, msg.Msg)
+			}
+			if tc.wantRevoked && !strings.Contains(msg.Msg, "invalid token") {
+				t.Errorf("token deleted before the body was complete was still accepted: %q", msg.Msg)
+			}
+		})
 	}
 }
