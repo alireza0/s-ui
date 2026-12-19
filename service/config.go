@@ -548,13 +548,13 @@ func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initU
 	}
 
 	dt := time.Now().Unix()
-	err = tx.Create(&model.Changes{
+	err = recordChanges(tx, model.Changes{
 		DateTime: dt,
 		Actor:    loginUser,
 		Key:      obj,
 		Action:   act,
 		Obj:      data,
-	}).Error
+	})
 	if err != nil {
 		return nil, err
 	}

@@ -92,6 +92,8 @@ func (a *APIv2Handler) postHandler(c *gin.Context) {
 		a.ApiService.ImportDb(c)
 		// Same as in apiHandler: the cached tokens must follow the new database.
 		a.ReloadTokens()
+	case "delChanges":
+		a.ApiService.DelChanges(c)
 	case "closeSessions":
 		a.ApiService.CloseSessions(c)
 	case "getCertPing":

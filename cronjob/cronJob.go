@@ -50,6 +50,9 @@ func (c *CronJob) Start(loc *time.Location, trafficAge int, statsBucketSeconds i
 	if trafficAge > 0 {
 		addJob("@daily", NewDelStatsJob(trafficAge), "old stats cleanup")
 	}
+	// Prune the changes log. Always scheduled: the job reads changesAge on
+	// each run, so a saved age applies without a restart.
+	addJob("@daily", NewDelChangesJob(), "old changes cleanup")
 	// Start core if it is not running
 	addJob("@every 5s", NewCheckCoreJob(), "core watchdog")
 	// database WAL checkpoint

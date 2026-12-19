@@ -165,6 +165,8 @@ var defaultValueMap = map[string]string{
 	"maintenance":        "false",
 	"globalReset":        "",
 	"globalResetLast":    "0",
+	"changesLog":         "true",
+	"changesAge":         "0",
 	"config":             defaultConfig,
 	"version":            config.GetVersion(),
 }
@@ -676,6 +678,17 @@ func (s *SettingService) Save(tx *gorm.DB, data json.RawMessage) error {
 				if err = tx.Model(model.Setting{}).Where("key = ?", "globalResetLast").Update("value", "0").Error; err != nil {
 					return err
 				}
+			}
+		}
+
+		if key == "changesLog" {
+			if _, err = strconv.ParseBool(obj); err != nil {
+				return common.NewError("invalid changesLog <", obj, ">: must be true or false")
+			}
+		}
+		if key == "changesAge" {
+			if days, convErr := strconv.Atoi(obj); convErr != nil || days < 0 {
+				return common.NewError("invalid changesAge <", obj, ">: must be a whole number of days, 0 to keep every entry")
 			}
 		}
 

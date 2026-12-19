@@ -69,6 +69,8 @@ func (a *APIHandler) postHandler(c *gin.Context) {
 	case "deleteToken":
 		a.ApiService.DeleteToken(c)
 		a.apiv2.ReloadTokens()
+	case "delChanges":
+		a.ApiService.DelChanges(c)
 	case "closeSessions":
 		a.ApiService.CloseSessions(c)
 	case "update":

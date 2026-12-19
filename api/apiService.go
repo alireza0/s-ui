@@ -277,6 +277,11 @@ func (a *ApiService) CheckChanges(c *gin.Context) {
 	jsonObj(c, changes, nil)
 }
 
+func (a *ApiService) DelChanges(c *gin.Context) {
+	err := a.ConfigService.DelChanges()
+	jsonMsg(c, "", err)
+}
+
 func (a *ApiService) GetKeypairs(c *gin.Context) {
 	kType := c.Query("k")
 	options := c.Query("o")
