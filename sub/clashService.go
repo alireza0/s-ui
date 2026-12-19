@@ -99,8 +99,8 @@ func (s *ClashService) GetClash(subId string) (*string, []string, error) {
 		return nil, nil, err
 	}
 
-	basicConfig, err := s.getClashConfig()
-	if err != nil || len(basicConfig) == 0 {
+	basicConfig, err := s.getClashConfigForGroup(client.Group)
+	if err != nil || strings.TrimSpace(basicConfig) == "" {
 		basicConfig = basicClashConfig
 	}
 
@@ -171,13 +171,8 @@ func clashTakenNames(basicConfig string) []string {
 	return names
 }
 
-func (s *ClashService) getClashConfig() (string, error) {
-	subClashExt, err := s.SettingService.GetSubClashExt()
-	if err != nil {
-		return "", err
-	}
-
-	return subClashExt, nil
+func (s *ClashService) getClashConfigForGroup(group string) (string, error) {
+	return s.SettingService.GetSubClashExtForGroup(group)
 }
 
 func (s *ClashService) ConvertToClashMeta(outbounds *[]map[string]interface{}, basicConfig string) (string, error) {

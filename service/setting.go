@@ -157,7 +157,9 @@ var defaultValueMap = map[string]string{
 	"subRemarkPrefix":    "true",
 	"subURI":             "",
 	"subJsonExt":         "",
+	"subJsonExtGroups":   "",
 	"subClashExt":        "",
+	"subClashExtGroups":  "",
 	"subCustomHeaders":   "",
 	"subClashNoDefGrp":   "false",
 	"subClashSprtAll":    "false",
@@ -660,6 +662,21 @@ func (s *SettingService) Save(tx *gorm.DB, data json.RawMessage) error {
 			}
 		}
 
+		// Per-group subscription templates are stored as JSON maps of
+		// client.Group -> template. Validate both the map shape and each
+		// template here so a syntax error is rejected while the operator is
+		// editing rather than breaking subscriptions for that group later.
+		if key == "subClashExtGroups" {
+			if obj, err = normalizeGroupTemplateMap(key, obj, validateClashTemplate); err != nil {
+				return err
+			}
+		}
+		if key == "subJsonExtGroups" {
+			if obj, err = normalizeGroupTemplateMap(key, obj, validateJsonTemplate); err != nil {
+				return err
+			}
+		}
+
 		// A bad spec used to be accepted here and only logged at the next
 		// panel start, so the reset silently never ran.
 		if key == "globalReset" && obj != "" && obj != "off" {
@@ -739,8 +756,48 @@ func (s *SettingService) GetSubJsonExt() (string, error) {
 	return s.getString("subJsonExt")
 }
 
+func (s *SettingService) GetSubJsonExtGroups() (string, error) {
+	return s.getString("subJsonExtGroups")
+}
+
+// GetSubJsonExtForGroup returns the sing-box JSON template override for the
+// given client group, falling back to the global subJsonExt when the group is
+// empty, unmapped, or maps to a blank template.
+func (s *SettingService) GetSubJsonExtForGroup(group string) (string, error) {
+	if strings.TrimSpace(group) != "" {
+		rawMap, err := s.GetSubJsonExtGroups()
+		if err != nil {
+			return "", err
+		}
+		if tmpl := lookupGroupTemplate("subJsonExtGroups", rawMap, group, validateJsonTemplate); tmpl != "" {
+			return tmpl, nil
+		}
+	}
+	return s.GetSubJsonExt()
+}
+
 func (s *SettingService) GetSubClashExt() (string, error) {
 	return s.getString("subClashExt")
+}
+
+func (s *SettingService) GetSubClashExtGroups() (string, error) {
+	return s.getString("subClashExtGroups")
+}
+
+// GetSubClashExtForGroup returns the Clash YAML template override for the
+// given client group, falling back to the global subClashExt when the group is
+// empty, unmapped, or maps to a blank template.
+func (s *SettingService) GetSubClashExtForGroup(group string) (string, error) {
+	if strings.TrimSpace(group) != "" {
+		rawMap, err := s.GetSubClashExtGroups()
+		if err != nil {
+			return "", err
+		}
+		if tmpl := lookupGroupTemplate("subClashExtGroups", rawMap, group, validateClashTemplate); tmpl != "" {
+			return tmpl, nil
+		}
+	}
+	return s.GetSubClashExt()
 }
 
 func (s *SettingService) GetSubCustomHeaders() (string, error) {
