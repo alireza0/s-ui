@@ -180,49 +180,6 @@ func (s *InboundService) Save(tx *gorm.DB, act string, data json.RawMessage, ini
 			}
 		}
 
-		if corePtr.IsRunning() {
-			if act == "edit" {
-				err = corePtr.RemoveInbound(oldTag)
-				if err != nil && err != os.ErrInvalid {
-					return err
-				}
-				// Closing the listener does not end the connections it has
-				// accepted. Those were authenticated once, against the stored
-				// inbound, and nothing asks them again, so an edit that takes
-				// their credentials away has to end them here. A rename does
-				// too: sessions carry the tag they arrived under, and every
-				// later close searches for the new one.
-				if box := corePtr.GetInstance(); box != nil &&
-					(!inbound.Enable || oldTag != inbound.Tag || ownCredentialsChanged(&old, &inbound)) {
-					box.SessionTracker().CloseByInbound(oldTag)
-				}
-			}
-
-			if inbound.Enable {
-				inboundConfig, err := inbound.MarshalJSON()
-				if err != nil {
-					return err
-				}
-
-				if act == "edit" {
-					inboundConfig, err = s.addUsers(tx, inboundConfig, inbound.Id, inbound.Type)
-				} else {
-					inboundConfig, err = s.initUsers(tx, inboundConfig, initUserIds, inbound.Type)
-				}
-				if err != nil {
-					return err
-				}
-
-				// An edited inbound with no enabled client left is not put back into the core
-				if act == "new" || !s.missingUsers(inbound.Type, inboundConfig) {
-					err = corePtr.AddInbound(inboundConfig)
-					if err != nil {
-						return err
-					}
-				}
-			}
-		}
-
 		err = util.FillOutJson(&inbound, hostname)
 		if err != nil {
 			return err
@@ -250,6 +207,52 @@ func (s *InboundService) Save(tx *gorm.DB, act string, data json.RawMessage, ini
 		}
 		if err != nil {
 			return err
+		}
+
+		// The core is only called now: a rollback cannot close a listener
+		// again, so whatever may refuse the save -- a disabled inbound's tag
+		// is taken in the database alone -- has to have refused it by here
+		if corePtr.IsRunning() {
+			if act == "edit" {
+				err = corePtr.RemoveInbound(oldTag)
+				if err != nil && err != os.ErrInvalid {
+					return err
+				}
+				// Closing the listener does not end the connections it has
+				// accepted. Those were authenticated once, against the stored
+				// inbound, and nothing asks them again, so an edit that takes
+				// their credentials away has to end them here. A rename does
+				// too: sessions carry the tag they arrived under, and every
+				// later close searches for the new one.
+				if box := corePtr.GetInstance(); box != nil &&
+					(!enable || oldTag != inbound.Tag || ownCredentialsChanged(&old, &inbound)) {
+					box.SessionTracker().CloseByInbound(oldTag)
+				}
+			}
+
+			if enable {
+				inboundConfig, err := inbound.MarshalJSON()
+				if err != nil {
+					return err
+				}
+
+				if act == "edit" {
+					inboundConfig, err = s.addUsers(tx, inboundConfig, inbound.Id, inbound.Type)
+				} else {
+					inboundConfig, err = s.initUsers(tx, inboundConfig, initUserIds, inbound.Type)
+				}
+				if err != nil {
+					return err
+				}
+
+				// An edited inbound with no enabled client left is not put back into the core
+				if act == "new" || !s.missingUsers(inbound.Type, inboundConfig) {
+					err = corePtr.AddInbound(inboundConfig)
+					if err != nil {
+						return err
+					}
+				}
+			}
 		}
 	case "del":
 		var tag string
