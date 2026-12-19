@@ -24,6 +24,14 @@ type APIv2Handler struct {
 	// deleteToken replace it from a gin handler on another connection.
 	tokensMu sync.RWMutex
 	tokens   []TokenInMemory
+	// reloadMu is held for a whole reload, so that loading the tokens from the
+	// database and installing them in memory happen as a single step. tokensMu
+	// only covers the swap and puts no order on two reloads: the one that read
+	// the table earlier could install its list later and revive a token that
+	// was deleted in between. It is not merged into tokensMu because the token
+	// check of every request takes that one and must never wait for the
+	// database.
+	reloadMu sync.Mutex
 }
 
 func NewAPIv2Handler(g *gin.RouterGroup) *APIv2Handler {
@@ -148,6 +156,9 @@ func (a *APIv2Handler) checkToken(c *gin.Context) {
 }
 
 func (a *APIv2Handler) ReloadTokens() {
+	a.reloadMu.Lock()
+	defer a.reloadMu.Unlock()
+
 	tokens, err := a.ApiService.LoadTokens()
 	if err != nil {
 		logger.Error("unable to load tokens: ", err)

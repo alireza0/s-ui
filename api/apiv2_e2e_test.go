@@ -6,9 +6,12 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 
 	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/database/model"
@@ -190,5 +193,68 @@ func TestAPIv2CoreGetActions(t *testing.T) {
 				t.Errorf("%s returned success: false, msg: %s", path, body.Msg)
 			}
 		})
+	}
+}
+
+// Every addToken and deleteToken request reloads the token list on its own
+// goroutine, so two reloads can run at once. A reload that read the table
+// before a deletion used to be able to install its list after the reload that
+// followed the deletion, and the deleted token then stayed valid until the
+// next token change or a restart.
+func TestAPIv2OverlappingReloadsDoNotRestoreDeletedToken(t *testing.T) {
+	_, token := apiv2TestServer(t)
+	a := NewAPIv2Handler(gin.New().Group("/apiv2"))
+	accepted := func() bool {
+		return a.findUsername(ctxFor(t, false, "192.0.2.1:1234", map[string]string{"Token": token})) != ""
+	}
+	if !accepted() {
+		t.Fatal("the seeded token is not accepted")
+	}
+
+	// Stop the first reload once it has read the table and before it installs
+	// what it read. Only the first read of tokens is stopped.
+	read, release := make(chan struct{}), make(chan struct{})
+	var held atomic.Bool
+	err := database.GetDB().Callback().Query().After("gorm:query").Register("test:hold_reload", func(tx *gorm.DB) {
+		if tx.Statement.Table == "tokens" && held.CompareAndSwap(false, true) {
+			close(read)
+			<-release
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	first, second := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(first)
+		a.ReloadTokens()
+	}()
+	select {
+	case <-read:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the first reload did not read the tokens")
+	}
+
+	if err := database.GetDB().Where("token = ?", token).Delete(&model.Tokens{}).Error; err != nil {
+		t.Fatalf("deleting the token: %v", err)
+	}
+	go func() {
+		defer close(second)
+		a.ReloadTokens()
+	}()
+	// Give the second reload time to finish. If reloads are serialised it is
+	// still waiting for the first one when the time is up; if they are not, it
+	// has installed the empty list by now and the first one overwrites it.
+	select {
+	case <-second:
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(release)
+	<-first
+	<-second
+
+	if accepted() {
+		t.Error("a deleted token is accepted again after two overlapping reloads")
 	}
 }
