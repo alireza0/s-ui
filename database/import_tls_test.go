@@ -11,6 +11,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -224,5 +225,116 @@ func TestRestoreKeepsHeadersAndRules(t *testing.T) {
 		if got[key] != want[key] {
 			t.Errorf("%s after restore = %q, want %q", key, got[key], want[key])
 		}
+	}
+}
+
+// keptDatabases lists the previous databases that imports saved beside the
+// live one, and counts those that contain an inbound with the given tag.
+func keptDatabases(t *testing.T, tag string) ([]string, int) {
+	t.Helper()
+	kept, err := filepath.Glob(config.GetDBPath() + ".backup-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	holding := 0
+	for _, path := range kept {
+		// Query a copy: opening the saved file where it lies would put -wal
+		// and -shm files next to it, and the glob above matches those too.
+		contents, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var count int64
+		if err := openBackup(t, contents).Table("inbounds").Where("tag = ?", tag).Count(&count).Error; err != nil {
+			t.Fatalf("%s is not a usable database: %v", path, err)
+		}
+		if count > 0 {
+			holding++
+		}
+	}
+	return kept, holding
+}
+
+// importFixture opens a fresh database, backs it up, and only then creates an
+// inbound with the given tag. The backup lacks that inbound, so after any
+// number of imports the file that has it is the database the first of them
+// replaced.
+func importFixture(t *testing.T, tag string) []byte {
+	t.Helper()
+	logger.InitLogger(logging.ERROR)
+	t.Setenv("SUI_DB_FOLDER", t.TempDir())
+	if err := InitDB(config.GetDBPath()); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&model.Setting{Key: "version", Value: config.GetVersion()}).Error; err != nil {
+		t.Fatal(err)
+	}
+	backup, err := GetDb("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&model.Inbound{Type: "vless", Tag: tag}).Error; err != nil {
+		t.Fatal(err)
+	}
+	return backup
+}
+
+// The name the replaced database is saved under carries the time only to the
+// second. Imports that followed each other inside one second all got the same
+// name, and each rename overwrote what the one before had saved: the database
+// the panel ran on before the first import was left in no file at all.
+func TestImportsInOneSecondKeepThePreImportDatabase(t *testing.T) {
+	backup := importFixture(t, "added-after-the-backup")
+
+	const imports = 3
+	for i := 0; i < imports; i++ {
+		if _, err := importDB(uploadFile{bytes.NewReader(backup)}); err != nil {
+			t.Fatalf("import %d: %v", i+1, err)
+		}
+	}
+
+	kept, holding := keptDatabases(t, "added-after-the-backup")
+	if len(kept) != imports {
+		t.Errorf("%d imports kept %d previous database(s): %v", imports, len(kept), kept)
+	}
+	if holding != 1 {
+		t.Errorf("the database from before the imports is in %d of the kept files, want 1: %v", holding, kept)
+	}
+}
+
+// Every import uses the same live database and the same s-ui.db.temp for the
+// upload. Overlapping ones used to rename and delete those files under each
+// other: an import failed because its s-ui.db.temp was gone, and the database
+// from before the imports was not saved anywhere.
+func TestImportsAtOnceKeepThePreImportDatabase(t *testing.T) {
+	backup := importFixture(t, "added-after-the-backup")
+
+	const imports = 4
+	errs := make([]error, imports)
+	var wg sync.WaitGroup
+	for i := 0; i < imports; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			_, errs[i] = importDB(uploadFile{bytes.NewReader(backup)})
+		}(i)
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Errorf("import %d: %v", i+1, err)
+		}
+	}
+
+	kept, holding := keptDatabases(t, "added-after-the-backup")
+	if len(kept) != imports {
+		t.Errorf("%d imports kept %d previous database(s): %v", imports, len(kept), kept)
+	}
+	if holding != 1 {
+		t.Errorf("the database from before the imports is in %d of the kept files, want 1: %v", holding, kept)
+	}
+	// The backup must be what ended up live, and the pool must still serve it.
+	if got := settingValues(t, "version")["version"]; got != config.GetVersion() {
+		t.Errorf("version in the live database after the imports = %q, want %q", got, config.GetVersion())
 	}
 }

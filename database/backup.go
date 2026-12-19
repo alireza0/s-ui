@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -104,7 +105,16 @@ func ImportDB(file multipart.File) ([]string, error) {
 	return cleared, nil
 }
 
+// importMu serializes imports. They all share the live database file, the
+// .temp copy of the upload and, inside one second, the name the replaced
+// database is saved under, so two running together move and remove files the
+// other one is still working on.
+var importMu sync.Mutex
+
 func importDB(file multipart.File) ([]string, error) {
+	importMu.Lock()
+	defer importMu.Unlock()
+
 	// Check if the file is a SQLite database
 	isValidDb, err := IsSQLiteDB(file)
 	if err != nil {
@@ -165,7 +175,7 @@ func importDB(file multipart.File) ([]string, error) {
 	removeSidecars(dbPath)
 
 	// Keep the pre-import database, timestamped, so a bad import is recoverable.
-	fallbackPath := fmt.Sprintf("%s.backup-%s", dbPath, time.Now().Format("20060102-150405"))
+	fallbackPath := freeFallbackPath(dbPath)
 	if err = os.Rename(dbPath, fallbackPath); err != nil {
 		reopen(dbPath)
 		return nil, common.NewErrorf("Error backing up current db file: %v", err)
@@ -235,6 +245,26 @@ func keepSessions(path string) error {
 		return common.NewErrorf("Error keeping sessions: %v", err)
 	}
 	return nil
+}
+
+// freeFallbackPath picks the name the replaced database is saved under: the
+// timestamped one, or that name with -1, -2, ... appended while something
+// already sits there. The timestamp alone repeats for every import within a
+// second, and again when the clock steps back, and os.Rename overwrites its
+// target without complaint: a second import then replaced the saved
+// pre-import database, of which no other copy existed, with the first upload.
+// The caller must hold importMu.
+func freeFallbackPath(dbPath string) string {
+	base := fmt.Sprintf("%s.backup-%s", dbPath, time.Now().Format("20060102-150405"))
+	path := base
+	for n := 1; ; n++ {
+		// Stop on any error, not only "not found": the rename that comes
+		// next reports whatever is wrong with the name.
+		if _, err := os.Lstat(path); err != nil {
+			return path
+		}
+		path = fmt.Sprintf("%s-%d", base, n)
+	}
 }
 
 // validateImport rejects a SQLite file that is not an s-ui database, before it
