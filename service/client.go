@@ -502,12 +502,10 @@ const (
 	changesInsertBatch = 1000
 )
 
-func (s *ClientService) DepleteClients() ([]uint, error) {
-	var err error
+func (s *ClientService) DepleteClients() (inboundIds []uint, err error) {
 	var clients []model.Client
 	var changes []model.Changes
 	var users []string
-	var inboundIds []uint
 
 	dt := time.Now().Unix()
 	db := database.GetDB()
@@ -515,7 +513,11 @@ func (s *ClientService) DepleteClients() ([]uint, error) {
 	tx := db.Begin()
 	defer func() {
 		if err == nil {
-			tx.Commit()
+			// The results carry names so that a failed commit can be returned
+			if err = tx.Commit().Error; err != nil {
+				inboundIds = nil
+				return
+			}
 			if err1 := db.Exec("PRAGMA wal_checkpoint(FULL)").Error; err1 != nil {
 				logger.Error("Error checkpointing WAL: ", err1.Error())
 			}

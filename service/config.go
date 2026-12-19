@@ -414,8 +414,7 @@ func (s *ConfigService) CheckOutbound(tag string, link string) core.CheckOutboun
 
 // Save applies one object's change. configBase is the ConfigStamp of the config
 // the caller's page was loaded with; a config save from a stale page is refused.
-func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initUsers string, loginUser string, hostname string, configBase string) ([]string, error) {
-	var err error
+func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initUsers string, loginUser string, hostname string, configBase string) (saved []string, err error) {
 	var objs []string = []string{obj}
 	// Set when the config object changed, or when the edited endpoint is one
 	// the route holds. The restart waits for the commit, or a later rollback
@@ -448,6 +447,12 @@ func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initU
 		if cErr := tx.Commit().Error; cErr != nil {
 			logger.Error("failed to commit config save: ", cErr)
 			s.InboundService.RestoreInboundsUsers(pushedUsers)
+			// This is why the results carry names: the database holds none
+			// of it, and the caller has to hear that instead of a success.
+			saved, err = nil, common.NewErrorf("failed to commit: %v", cErr)
+			// The users were put back above; any other change reached the
+			// core before the commit and needs it started again.
+			s.revertCore(obj, nil)
 			return
 		}
 		// The push in the transaction reached no core, or one replaced since,
@@ -557,6 +562,31 @@ func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initU
 	LastUpdate = time.Now().Unix()
 
 	return objs, nil
+}
+
+// revertCore brings the running core back in line with the database when a
+// save that the core had already been given could not be committed. Left
+// alone, the core would go on with a change the operator was just told is not
+// saved, and the next update read from the database would silently undo it.
+// Users can be swapped in place, the way the deplete job does it; every other
+// kind has no in-place undo and needs the core started again. The config
+// object is absent: its restart only happens once the commit went through.
+func (s *ConfigService) revertCore(obj string, inboundIds []uint) {
+	if !corePtr.IsRunning() {
+		return
+	}
+	var err error
+	switch obj {
+	case "clients":
+		if len(inboundIds) > 0 {
+			err = s.InboundService.UpdateInboundsUsers(database.GetDB(), inboundIds)
+		}
+	case "tls", "inbounds", "outbounds", "services", "endpoints":
+		err = s.RestartCore()
+	}
+	if err != nil {
+		logger.Error("failed to revert core after a failed commit: ", err)
+	}
 }
 
 func (s *ConfigService) CheckChanges(lu string) (bool, error) {
