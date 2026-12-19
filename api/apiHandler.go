@@ -60,6 +60,9 @@ func (a *APIHandler) postHandler(c *gin.Context) {
 		a.ApiService.SubConvert(c)
 	case "importdb":
 		a.ApiService.ImportDb(c)
+		// The import swapped the database under the token API's cached list;
+		// the restart that would refresh it only comes a few seconds later.
+		a.apiv2.ReloadTokens()
 	case "addToken":
 		a.ApiService.AddToken(c)
 		a.apiv2.ReloadTokens()
