@@ -155,24 +155,11 @@ func (h *Inbound) newConnection(ctx context.Context, conn net.Conn, metadata ada
 	return err
 }
 
-// authenticatedUser reports the user this inbound's handshake has verified.
-// With no users configured there is no authenticator and nothing is verified,
-// but sing passes on the user ID of a SOCKS4 request regardless. The peer picks
-// that ID freely; accepted as the user, it would have the session tracker count
-// the traffic against any client the peer names. So with no users the metadata
-// stays as it arrived: the user of an inbound that detoured here, or no user.
-func (h *Inbound) authenticatedUser(ctx context.Context) (string, bool) {
-	if h.authenticator == nil {
-		return "", false
-	}
-	return auth.UserFromContext[string](ctx)
-}
-
 func (h *Inbound) newUserConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
 	metadata.Inbound = h.Tag()
 	metadata.InboundType = h.Type()
-	user, loaded := h.authenticatedUser(ctx)
-	if !loaded {
+	user, loaded := auth.UserFromContext[string](ctx)
+	if h.authenticator == nil || !loaded {
 		h.logger.InfoContext(ctx, "inbound connection to ", metadata.Destination)
 		h.router.RouteConnectionEx(ctx, conn, metadata, onClose)
 		return
@@ -186,8 +173,8 @@ func (h *Inbound) streamUserPacketConnection(ctx context.Context, conn N.PacketC
 	metadata.Inbound = h.Tag()
 	metadata.InboundType = h.Type()
 	metadata.OriginDestination = M.SocksaddrFromNet(conn.LocalAddr()).Unwrap()
-	user, loaded := h.authenticatedUser(ctx)
-	if !loaded {
+	user, loaded := auth.UserFromContext[string](ctx)
+	if h.authenticator == nil || !loaded {
 		if !metadata.Destination.IsValid() {
 			h.logger.InfoContext(ctx, "inbound packet connection")
 		} else {

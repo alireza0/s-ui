@@ -14,7 +14,8 @@ import (
 const apiSecretLength = 32
 
 // to1_6_12 gives a random secret to every stored api service that has none,
-// which is what saving such a service does from now on. Without a secret
+// which is what saving such a service does from now on, and drops the services
+// of types sing-box has removed. Without a secret
 // sing-box authenticates no call on the service, and the connections it lists
 // carry each client's name, which is that client's subscription id.
 func to1_6_12(tx *gorm.DB) error {
@@ -27,6 +28,22 @@ func to1_6_12(tx *gorm.DB) error {
 	}
 	if changed > 0 {
 		fmt.Printf("api: generated a secret for %d api service(s) that had none\n", changed)
+	}
+	return dropRemovedServices(tx)
+}
+
+// removedServiceTypes are the service types sing-box no longer has: the CCM
+// and OCM services went in 1.14.10. A stored one would keep the core from
+// starting at all, since sing-box refuses a config with a type it does not know.
+var removedServiceTypes = []string{"ccm", "ocm"}
+
+func dropRemovedServices(tx *gorm.DB) error {
+	res := tx.Exec("DELETE FROM services WHERE type IN ?", removedServiceTypes)
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected > 0 {
+		fmt.Printf("services: removed %d ccm/ocm service(s), which sing-box no longer supports\n", res.RowsAffected)
 	}
 	return nil
 }

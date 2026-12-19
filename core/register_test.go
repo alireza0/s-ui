@@ -59,7 +59,7 @@ func TestDNSTransportRegistry(t *testing.T) {
 
 func TestServiceRegistry(t *testing.T) {
 	assertRegistered(t, "service", ServiceRegistry().OptionTypes(),
-		C.TypeResolved, C.TypeSSMAPI, C.TypeDERP, C.TypeCCM, C.TypeOCM,
+		C.TypeResolved, C.TypeSSMAPI, C.TypeDERP,
 		// new in 1.14
 		C.TypeAPI, C.TypeOOMKiller, C.TypeUSBIPServer, C.TypeUSBIPClient,
 	)

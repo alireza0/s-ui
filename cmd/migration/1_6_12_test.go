@@ -70,3 +70,32 @@ func TestAddAPIServiceSecrets(t *testing.T) {
 		}
 	}
 }
+
+// sing-box 1.14.10 dropped the ccm and ocm services, and a config holding one
+// no longer loads, so the migration removes them and leaves the rest.
+func TestDropRemovedServices(t *testing.T) {
+	db := openTestDB(t)
+	if err := db.AutoMigrate(&model.Service{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, srv := range []model.Service{
+		{Type: "ccm", Tag: "claude", Options: json.RawMessage(`{"listen": "::", "listen_port": 8080}`)},
+		{Type: "ocm", Tag: "codex", Options: json.RawMessage(`{"listen": "::", "listen_port": 8081}`)},
+		{Type: "resolved", Tag: "kept", Options: json.RawMessage(`{"listen": "::", "listen_port": 5353}`)},
+	} {
+		if err := db.Create(&srv).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := to1_6_12(db); err != nil {
+		t.Fatal(err)
+	}
+	var tags []string
+	if err := db.Model(&model.Service{}).Order("tag").Pluck("tag", &tags).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(tags) != 1 || tags[0] != "kept" {
+		t.Errorf("expected only the resolved service to remain, got %v", tags)
+	}
+}

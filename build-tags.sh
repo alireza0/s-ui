@@ -19,7 +19,10 @@
 # -l:libcronet.a". The linkname tags require -checklinkname=0, which is why
 # ldflags_for exists -- the pair used to be kept in step by hand in three files.
 
-BASE_TAGS="with_quic,with_grpc,with_utls,with_acme,with_gvisor,with_tailscale,with_cloudflared,with_openconnect,with_openvpn"
+# http2legacy keeps the golang.org/x/net/http2 implementation on Go 1.27 and
+# later, which sing-box 1.14.10 asks for to keep HTTP/2 connection reuse and
+# reset working; without it x/net hands HTTP/2 to net/http's own.
+BASE_TAGS="with_quic,with_grpc,with_utls,with_acme,with_gvisor,with_tailscale,with_cloudflared,with_openconnect,with_openvpn,http2legacy"
 LINKNAME_TAGS="badlinkname,tfogo_checklinkname0"
 NAIVE_TAGS="with_naive_outbound"
 

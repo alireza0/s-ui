@@ -227,22 +227,13 @@ func (h *MultiInbound) updateUsers(users []string, uPSKs []string) ([]io.Closer,
 	return stale, nil
 }
 
-// swapUsers publishes a copy of the service that serves the new list. The
-// copy is shallow: the UDP sessions and the replay filter stay shared, and
-// only the key tables, which UpdateUsersWithPasswords replaces wholesale, are
-// its own. The caller holds managedAccess, so no two swaps interleave.
+// swapUsers gives the service the new list and publishes it with the logins it
+// serves. sing-shadowsocks builds the new key tables aside and switches to them
+// under its own lock, so packets being matched against the list see the old one
+// or the new one, never one half written. The caller holds managedAccess, so no
+// two swaps interleave.
 func (h *MultiInbound) swapUsers(userList []multiUser, uPSKs []string) error {
-	var service shadowsocks.MultiService[multiUser]
-	switch old := h.service.Load().MultiService.(type) {
-	case *shadowaead.MultiService[multiUser]:
-		updated := *old
-		service = &updated
-	case *shadowaead_2022.MultiService[multiUser]:
-		updated := *old
-		service = &updated
-	default:
-		return os.ErrInvalid
-	}
+	service := h.service.Load().MultiService
 	if err := service.UpdateUsersWithPasswords(userList, uPSKs); err != nil {
 		return err
 	}
@@ -331,7 +322,7 @@ func (h *MultiInbound) NewConnection(ctx context.Context, conn net.Conn, metadat
 	if !ok {
 		return
 	}
-	err := h.service.Load().NewConnection(ctx, conn, adapter.UpstreamMetadata(metadata))
+	err := h.service.Load().NewConnection(adapter.WithContext(ctx, &metadata), conn, adapter.UpstreamMetadata(metadata))
 	N.CloseOnHandshakeFailure(conn, onClose, err)
 	if err != nil {
 		if E.IsClosedOrCanceled(err) {
@@ -351,6 +342,7 @@ func (h *MultiInbound) NewPacket(buffer *buf.Buffer, source M.Socksaddr) {
 }
 
 func (h *MultiInbound) newConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext) error {
+	metadata.User = adapter.ContextFrom(ctx).User
 	authUser, loaded := auth.UserFromContext[multiUser](ctx)
 	if !loaded {
 		return os.ErrInvalid

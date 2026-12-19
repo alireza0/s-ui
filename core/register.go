@@ -51,8 +51,6 @@ import (
 	"github.com/sagernet/sing-box/protocol/vmess"
 	"github.com/sagernet/sing-box/protocol/wireguard"
 	"github.com/sagernet/sing-box/service/api"
-	"github.com/sagernet/sing-box/service/ccm"
-	"github.com/sagernet/sing-box/service/ocm"
 	originca "github.com/sagernet/sing-box/service/origin_ca"
 	"github.com/sagernet/sing-box/service/resolved"
 	_ "github.com/sagernet/sing-box/transport/v2rayquic"
@@ -162,8 +160,6 @@ func ServiceRegistry() *service.Registry {
 	hysteria2.RegisterRealmService(registry)
 
 	registerDERPService(registry)
-	ccm.RegisterService(registry)
-	ocm.RegisterService(registry)
 	registerOOMKillerService(registry)
 	registerUSBIPServices(registry)
 
