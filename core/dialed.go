@@ -56,21 +56,46 @@ func Dialed(peer, local string) bool {
 	if !want.local.IsValid() || !want.remote.IsValid() {
 		return false
 	}
-	now := time.Now()
+	// With tcp_fast_open the request can reach the listener before the dialer
+	// has learnt its own address: the connection is made by its first write,
+	// and the address is filled in once that write returns. While some
+	// recorded connection still has none, it may be the one asked about, so
+	// it is given a moment.
+	for wait := 0; ; wait++ {
+		found, unknown := dialedLookup(want)
+		if found || !unknown || wait == dialedAddressWaits {
+			return found
+		}
+		time.Sleep(dialedAddressPoll)
+	}
+}
 
+const (
+	dialedAddressWaits = 40
+	dialedAddressPoll  = 5 * time.Millisecond
+)
+
+// dialedLookup reports whether want is a connection the core dialed, and
+// whether an open one does not know its local address yet.
+func dialedLookup(want connEnds) (found bool, unknown bool) {
+	now := time.Now()
 	dialed.access.Lock()
 	defer dialed.access.Unlock()
-	if closedAt, found := dialed.closed[want]; found && now.Sub(closedAt) <= dialedLinger {
-		return true
+	if closedAt, ok := dialed.closed[want]; ok && now.Sub(closedAt) <= dialedLinger {
+		return true, false
 	}
 	// Ask each connection for its ends here rather than when it is recorded:
 	// with tcp_fast_open it has none until its first write.
 	for conn := range dialed.open {
-		if conn.ends() == want {
-			return true
+		ends := conn.ends()
+		if ends == want {
+			return true, false
+		}
+		if !ends.local.IsValid() || ends.local.Port() == 0 {
+			unknown = true
 		}
 	}
-	return false
+	return false, unknown
 }
 
 func parseEnd(address string) netip.AddrPort {
