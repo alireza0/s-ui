@@ -24,7 +24,7 @@ func TestDefaultConfigRefusesInternalDestinations(t *testing.T) {
 	ctx := core.Context(context.Background(), core.InboundRegistry(), core.OutboundRegistry(),
 		core.EndpointRegistry(), core.DNSTransportRegistry(), core.ServiceRegistry(), core.CertificateProviderRegistry())
 	var options option.Options
-	if err := options.UnmarshalJSONContext(ctx, []byte(defaultConfig)); err != nil {
+	if err := options.UnmarshalJSONContext(ctx, newInstallConfig(t)); err != nil {
 		t.Fatalf("parse default config: %v", err)
 	}
 	if options.Route == nil {

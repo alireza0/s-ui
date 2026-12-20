@@ -100,6 +100,18 @@ func (a *ApiService) getData(c *gin.Context) (interface{}, error) {
 		if err != nil {
 			return "", err
 		}
+		rules, err := a.RouteRuleService.GetAll()
+		if err != nil {
+			return "", err
+		}
+		dnsServers, err := a.DnsServerService.GetAll()
+		if err != nil {
+			return "", err
+		}
+		dnsRules, err := a.DnsRuleService.GetAll()
+		if err != nil {
+			return "", err
+		}
 		subURI, err := a.SettingService.GetFinalSubURI(getHostname(c))
 		if err != nil {
 			return "", err
@@ -116,6 +128,9 @@ func (a *ApiService) getData(c *gin.Context) (interface{}, error) {
 		data["outbounds"] = outbounds
 		data["endpoints"] = endpoints
 		data["services"] = services
+		data["rules"] = rules
+		data["dnsservers"] = dnsServers
+		data["dnsrules"] = dnsRules
 		data["subURI"] = subURI
 		data["enableTraffic"] = trafficAge > 0
 		data["onlines"] = onlines
@@ -157,6 +172,24 @@ func (a *ApiService) LoadPartialData(c *gin.Context, objs []string) error {
 				return err
 			}
 			data[obj] = services
+		case "rules":
+			rules, err := a.RouteRuleService.GetAll()
+			if err != nil {
+				return err
+			}
+			data[obj] = rules
+		case "dnsservers":
+			servers, err := a.DnsServerService.GetAll()
+			if err != nil {
+				return err
+			}
+			data[obj] = servers
+		case "dnsrules":
+			rules, err := a.DnsRuleService.GetAll()
+			if err != nil {
+				return err
+			}
+			data[obj] = rules
 		case "tls":
 			tlsConfigs, err := a.TlsService.GetAll()
 			if err != nil {

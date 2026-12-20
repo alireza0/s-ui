@@ -11,6 +11,8 @@ import (
 	"github.com/alireza0/s-ui/database/model"
 	"github.com/alireza0/s-ui/logger"
 	"github.com/alireza0/s-ui/util/common"
+
+	"gorm.io/gorm"
 )
 
 var (
@@ -35,6 +37,9 @@ type ConfigService struct {
 	OutboundService
 	ServicesService
 	EndpointService
+	RouteRuleService
+	DnsRuleService
+	DnsServerService
 }
 
 // SingBoxConfig is the shape GetConfig decodes the stored base config into
@@ -68,13 +73,25 @@ func NewConfigService(core *core.Core) *ConfigService {
 	return &ConfigService{}
 }
 
+// GetConfig builds the whole sing-box config: the base config given, or the
+// stored one when data is empty, with the objects the tables hold put in.
 func (s *ConfigService) GetConfig(data string) (*[]byte, error) {
+	return s.buildConfig(database.GetDB(), data)
+}
+
+func (s *ConfigService) buildConfig(db *gorm.DB, data string) (*[]byte, error) {
 	var err error
+	// With no config stored yet the default one stands in, and it names the
+	// default DNS servers: the default rows go with it, whatever the tables
+	// hold. Storing the default config puts the same rows in the tables.
+	defaultRows := false
 	if len(data) == 0 {
-		data, err = s.SettingService.GetConfig()
+		var stored bool
+		data, stored, err = storedConfigRow(db)
 		if err != nil {
 			return nil, err
 		}
+		defaultRows = !stored
 	}
 	singboxConfig := SingBoxConfig{}
 	err = json.Unmarshal([]byte(data), &singboxConfig)
@@ -82,20 +99,32 @@ func (s *ConfigService) GetConfig(data string) (*[]byte, error) {
 		return nil, err
 	}
 
-	singboxConfig.Inbounds, err = s.InboundService.GetAllConfig(database.GetDB())
+	singboxConfig.Inbounds, err = s.InboundService.GetAllConfig(db)
 	if err != nil {
 		return nil, err
 	}
-	singboxConfig.Outbounds, err = s.OutboundService.GetAllConfig(database.GetDB())
+	singboxConfig.Outbounds, err = s.OutboundService.GetAllConfig(db)
 	if err != nil {
 		return nil, err
 	}
-	singboxConfig.Services, err = s.ServicesService.GetAllConfig(database.GetDB())
+	singboxConfig.Services, err = s.ServicesService.GetAllConfig(db)
 	if err != nil {
 		return nil, err
 	}
-	singboxConfig.Endpoints, err = s.EndpointService.GetAllConfig(database.GetDB())
+	singboxConfig.Endpoints, err = s.EndpointService.GetAllConfig(db)
 	if err != nil {
+		return nil, err
+	}
+	var lists *routingLists
+	if defaultRows {
+		lists, err = defaultRoutingLists()
+	} else {
+		lists, err = loadRoutingLists(db)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err = lists.apply(&singboxConfig); err != nil {
 		return nil, err
 	}
 	if err = ensureDefaultHTTPClient(&singboxConfig); err != nil {
@@ -516,8 +545,25 @@ func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initU
 			// means the stored one: the core starts again with that.
 			restartWith = json.RawMessage{}
 		}
+	case "rules":
+		if act == "import" {
+			err = s.RouteRuleService.Import(tx, data)
+			objs = append(objs, "config")
+		} else {
+			err = s.RouteRuleService.Save(tx, act, data)
+		}
+		restartWith = json.RawMessage{}
+	case "dnsrules":
+		err = s.DnsRuleService.Save(tx, act, data)
+		restartWith = json.RawMessage{}
+	case "dnsservers":
+		err = s.DnsServerService.Save(tx, act, data)
+		restartWith = json.RawMessage{}
 	case "config":
 		if err = s.SettingService.checkConfigBase(tx, configBase); err != nil {
+			return nil, err
+		}
+		if err = checkBaseConfigLists(data); err != nil {
 			return nil, err
 		}
 		err = s.SettingService.SaveConfig(tx, data)

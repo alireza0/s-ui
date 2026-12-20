@@ -3,7 +3,6 @@ package service
 import (
 	"encoding/json"
 	"slices"
-	"strconv"
 	"strings"
 
 	"github.com/alireza0/s-ui/database"
@@ -16,12 +15,18 @@ import (
 // storedConfig loads the base config that the core is built from, falling
 // back to the default one while the database has no row for it yet.
 func storedConfig(tx *gorm.DB) (string, error) {
+	config, _, err := storedConfigRow(tx)
+	return config, err
+}
+
+// storedConfigRow is storedConfig, and whether the row is there at all.
+func storedConfigRow(tx *gorm.DB) (string, bool, error) {
 	var setting model.Setting
 	err := tx.Model(model.Setting{}).Where("key = ?", "config").First(&setting).Error
 	if database.IsNotFound(err) {
-		return defaultValueMap["config"], nil
+		return defaultValueMap["config"], false, nil
 	}
-	return setting.Value, err
+	return setting.Value, err == nil, err
 }
 
 // routeReferences lists the places in the stored route config that send
@@ -41,26 +46,26 @@ func routeReferences(tx *gorm.DB, tag string) (refs []string, held bool, err err
 	}
 	var parsed struct {
 		Route *struct {
-			Final string            `json:"final"`
-			Rules []json.RawMessage `json:"rules"`
+			Final string `json:"final"`
 		} `json:"route"`
 	}
-	if err = json.Unmarshal([]byte(config), &parsed); err != nil || parsed.Route == nil {
-		// A config the panel cannot read is checked by sing-box itself.
-		return nil, false, nil
-	}
-	if parsed.Route.Final == tag {
+	// A config the panel cannot read is checked by sing-box itself.
+	if json.Unmarshal([]byte(config), &parsed) == nil && parsed.Route != nil && parsed.Route.Final == tag {
 		refs = append(refs, "route.final")
 		held = true
 	}
-	for i, rawRule := range parsed.Route.Rules {
+	rows, err := routeRuleTable.list(tx)
+	if err != nil {
+		return nil, false, err
+	}
+	for i, row := range rows {
 		// Only the top-level rule carries the action: the sub-rules of a
 		// logical rule are pure matchers.
 		var rule struct {
 			Action   string `json:"action"`
 			Outbound string `json:"outbound"`
 		}
-		if json.Unmarshal(rawRule, &rule) != nil {
+		if json.Unmarshal(row.Rule, &rule) != nil {
 			continue
 		}
 		routes := false
@@ -68,9 +73,9 @@ func routeReferences(tx *gorm.DB, tag string) (refs []string, held bool, err err
 		case "", "route", "bypass":
 			routes = rule.Outbound == tag
 		}
-		prefers := rulePrefers(rawRule, tag)
+		prefers := rulePrefers(row.Rule, tag)
 		if routes || prefers {
-			refs = append(refs, "route.rules["+strconv.Itoa(i)+"]")
+			refs = append(refs, describe(routeRuleTable.label, i, row.Name))
 		}
 		held = held || prefers
 	}
@@ -154,30 +159,16 @@ func checkRuleSelectors(tx *gorm.DB, kind string, selector string, oldName strin
 	if oldName == "" || oldName == newName {
 		return nil
 	}
-	config, err := storedConfig(tx)
-	if err != nil {
-		return err
-	}
-	type ruleList struct {
-		Rules []json.RawMessage `json:"rules"`
-	}
-	var parsed struct {
-		Route ruleList `json:"route"`
-		DNS   ruleList `json:"dns"`
-	}
-	if json.Unmarshal([]byte(config), &parsed) != nil {
-		// A config the panel cannot read is checked by sing-box itself.
-		return nil
-	}
 	var refs []string
-	for i, rule := range parsed.Route.Rules {
-		if selectsOnly(rule, selector, oldName, newName) {
-			refs = append(refs, "route.rules["+strconv.Itoa(i)+"]")
+	for _, table := range []ruleTable{routeRuleTable, dnsRuleTable} {
+		rows, err := table.list(tx)
+		if err != nil {
+			return err
 		}
-	}
-	for i, rule := range parsed.DNS.Rules {
-		if selectsOnly(rule, selector, oldName, newName) {
-			refs = append(refs, "dns.rules["+strconv.Itoa(i)+"]")
+		for i, row := range rows {
+			if selectsOnly(row.Rule, selector, oldName, newName) {
+				refs = append(refs, describe(table.label, i, row.Name))
+			}
 		}
 	}
 	if len(refs) == 0 {

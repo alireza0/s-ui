@@ -118,6 +118,12 @@ func MigrateDb() error {
 		}
 	}
 
+	if compareVersions(dbVersion, "1.7.0") < 0 {
+		if err := to1_7_0(tx); err != nil {
+			return fmt.Errorf("migration to 1.7.0 failed: %w", err)
+		}
+	}
+
 	if err := setVersion(tx, currentVersion); err != nil {
 		return fmt.Errorf("update version failed: %w", err)
 	}

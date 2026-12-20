@@ -73,6 +73,14 @@ func (c *Core) running() (*Box, error) {
 	return c.instance, nil
 }
 
+// CheckOptions reads a config the way Start does, and builds nothing. It
+// catches what sing-box refuses to parse -- an unknown key, a wrong type, an
+// action it does not have -- but not a tag that names nothing.
+func (c *Core) CheckOptions(sbConfig []byte) error {
+	var opt option.Options
+	return opt.UnmarshalJSONContext(c.ctx, sbConfig)
+}
+
 // Start builds a box from the config and publishes it. The build and the start
 // run outside the lock -- they bind listeners and take seconds -- and only the
 // publish is locked, so a half-built box is never visible.

@@ -18,15 +18,11 @@ func TestRouteReferencesBlockRemoval(t *testing.T) {
 	corePtr = core.NewCore()
 	t.Cleanup(func() { corePtr = prev })
 
-	settings := SettingService{}
-	err := settings.SetConfig(`{"route":{"final":"wg","rules":[
+	setFullConfig(t, `{"route":{"final":"wg","rules":[
 		{"domain":["a.example"],"outbound":"proxy"},
 		{"type":"logical","mode":"or","rules":[{"domain":["b.example"]}],"action":"route","outbound":"proxy"},
 		{"domain":["c.example"],"action":"reject"}
 	]}}`)
-	if err != nil {
-		t.Fatal(err)
-	}
 	for _, tag := range []string{"proxy", "free"} {
 		if err := db.Create(&model.Outbound{Type: "direct", Tag: tag, Options: json.RawMessage(`{}`)}).Error; err != nil {
 			t.Fatal(err)
@@ -58,7 +54,7 @@ func TestRouteReferencesBlockRemoval(t *testing.T) {
 
 	t.Run("delete referenced outbound", func(t *testing.T) {
 		err := outbounds.Save(db, "del", tagJSON("proxy"))
-		expectBlocked(t, err, "route.rules[0], route.rules[1]")
+		expectBlocked(t, err, "route rule #1, route rule #2")
 	})
 	t.Run("rename referenced outbound", func(t *testing.T) {
 		data, _ := json.Marshal(map[string]any{"id": proxy.Id, "type": "direct", "tag": "proxy2"})
@@ -87,28 +83,24 @@ func TestRouteReferencesBlockRemoval(t *testing.T) {
 // written as one tag or as a list, and at any depth of a logical rule.
 func TestRouteReferencesPreferredBy(t *testing.T) {
 	db := clientTestDB(t)
-	settings := SettingService{}
-	err := settings.SetConfig(`{"route":{"final":"last","rules":[
+	setFullConfig(t, `{"route":{"final":"last","rules":[
 		{"preferred_by":"one","outbound":"direct"},
 		{"preferred_by":["two","three"],"action":"reject"},
 		{"type":"logical","mode":"and","rules":[
 			{"type":"logical","mode":"or","rules":[{"preferred_by":["four"]}]}
 		],"outbound":"by-tag"}
 	]}}`)
-	if err != nil {
-		t.Fatal(err)
-	}
 	cases := []struct {
 		tag  string
 		refs string
 		held bool
 	}{
-		{"one", "route.rules[0]", true},
-		{"three", "route.rules[1]", true},
-		{"four", "route.rules[2]", true},
+		{"one", "route rule #1", true},
+		{"three", "route rule #2", true},
+		{"four", "route rule #3", true},
 		{"last", "route.final", true},
-		{"by-tag", "route.rules[2]", false},
-		{"direct", "route.rules[0]", false},
+		{"by-tag", "route rule #3", false},
+		{"direct", "route rule #1", false},
 		{"free", "", false},
 	}
 	for _, tc := range cases {
@@ -127,8 +119,8 @@ func TestRouteReferencesPreferredBy(t *testing.T) {
 	if err := db.Create(&model.Endpoint{Type: "wireguard", Tag: "one", Options: json.RawMessage(`{}`)}).Error; err != nil {
 		t.Fatal(err)
 	}
-	err = (&EndpointService{}).Save(db, "del", json.RawMessage(`"one"`))
-	if err == nil || !strings.Contains(err.Error(), "route.rules[0]") {
+	err := (&EndpointService{}).Save(db, "del", json.RawMessage(`"one"`))
+	if err == nil || !strings.Contains(err.Error(), "route rule #1") {
 		t.Errorf("an endpoint named by preferred_by was deleted: %v", err)
 	}
 }
@@ -207,12 +199,9 @@ func TestRuleSelectorsBlockRename(t *testing.T) {
 	corePtr = core.NewCore()
 	t.Cleanup(func() { corePtr = prev })
 
-	settings := SettingService{}
 	setRules := func(t *testing.T, config string) {
 		t.Helper()
-		if err := settings.SetConfig(config); err != nil {
-			t.Fatal(err)
-		}
+		setFullConfig(t, config)
 	}
 	inbounds := InboundService{}
 	endpoints := EndpointService{}
@@ -282,13 +271,13 @@ func TestRuleSelectorsBlockRename(t *testing.T) {
 		]}
 	}`)
 	t.Run("rename selected inbound", func(t *testing.T) {
-		expectBlocked(t, renameInbound("guest-eu"), "inbound [guest] is selected by route.rules[0], route.rules[2], dns.rules[1]")
+		expectBlocked(t, renameInbound("guest-eu"), "inbound [guest] is selected by route rule #1, route rule #3, DNS rule #2")
 	})
 	t.Run("rename selected endpoint", func(t *testing.T) {
-		expectBlocked(t, renameEndpoint("wg2"), "endpoint [wg] is selected by route.rules[3]")
+		expectBlocked(t, renameEndpoint("wg2"), "endpoint [wg] is selected by route rule #4")
 	})
 	t.Run("rename selected client", func(t *testing.T) {
-		expectBlocked(t, renameClient("edit", "gina-2"), "client [gina] is selected by route.rules[2], dns.rules[0]")
+		expectBlocked(t, renameClient("edit", "gina-2"), "client [gina] is selected by route rule #3, DNS rule #1")
 		expectBlocked(t, renameClient("editbulk", "gina-2"), "add [gina-2] to the rule first")
 	})
 	t.Run("edit without rename", func(t *testing.T) {

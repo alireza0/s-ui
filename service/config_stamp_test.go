@@ -12,17 +12,17 @@ import (
 
 // A page left open across a restore, or in another tab, holds an older config.
 // Its save must be refused instead of writing that config -- and the routing
-// rules it lacks -- over the stored one (#1374).
+// settings it lacks -- over the stored one (#1374).
 func TestConfigSaveFromAStalePageIsRefused(t *testing.T) {
 	s := lifecycleService(t)
 	db := database.GetDB()
-	stored := `{"route":{"rules":[{"action":"sniff"},{"outbound":"proxy","domain":["example.com"]}]}}`
+	stored := `{"route":{"final":"proxy","default_domain_resolver":"local"}}`
 	if err := db.Create(&model.Setting{Key: "config", Value: stored}).Error; err != nil {
 		t.Fatal(err)
 	}
-	stale := ConfigStamp(`{"route":{"rules":[]}}`)
+	stale := ConfigStamp(`{"route":{}}`)
 
-	_, err := s.Save("config", "set", []byte(`{"route":{"rules":[]}}`), "", "admin", "localhost", stale)
+	_, err := s.Save("config", "set", []byte(`{"route":{}}`), "", "admin", "localhost", stale)
 	if !errors.Is(err, ErrConfigChanged) {
 		t.Fatalf("save from a stale page: got %v, want ErrConfigChanged", err)
 	}

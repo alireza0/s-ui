@@ -17,12 +17,9 @@ import (
 func TestEditOfEndpointHeldByRouteRestartsCore(t *testing.T) {
 	s := lifecycleService(t)
 	t.Cleanup(func() { _ = s.StopCore() })
-	err := s.SettingService.SetConfig(`{"log":{"level":"error"},"route":{"rules":[
+	setFullConfig(t, `{"log":{"level":"error"},"route":{"rules":[
 		{"preferred_by":["exit"],"outbound":"exit"}
 	]}}`)
-	if err != nil {
-		t.Fatal(err)
-	}
 	const key = "YAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk="
 	endpoint := func(id uint, tag string, mtu int, privateKey string) json.RawMessage {
 		data, _ := json.Marshal(map[string]any{
