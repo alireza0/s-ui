@@ -545,20 +545,29 @@ func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initU
 			// means the stored one: the core starts again with that.
 			restartWith = json.RawMessage{}
 		}
-	case "rules":
-		if act == "import" {
+	case "rules", "dnsrules", "dnsservers":
+		var base string
+		if base, err = storedConfig(tx); err != nil {
+			return nil, err
+		}
+		switch {
+		case obj == "rules" && act == "import":
 			err = s.RouteRuleService.Import(tx, data)
 			objs = append(objs, "config")
-		} else {
+		case obj == "rules":
 			err = s.RouteRuleService.Save(tx, act, data)
+		case obj == "dnsrules":
+			err = s.DnsRuleService.Save(tx, act, data)
+		default:
+			err = s.DnsServerService.Save(tx, act, data)
 		}
-		restartWith = json.RawMessage{}
-	case "dnsrules":
-		err = s.DnsRuleService.Save(tx, act, data)
-		restartWith = json.RawMessage{}
-	case "dnsservers":
-		err = s.DnsServerService.Save(tx, act, data)
-		restartWith = json.RawMessage{}
+		if err != nil {
+			return nil, err
+		}
+		var restart bool
+		if restart, err = s.applyRouting(tx, base, true); restart {
+			restartWith = json.RawMessage{}
+		}
 	case "config":
 		if err = s.SettingService.checkConfigBase(tx, configBase); err != nil {
 			return nil, err
@@ -566,13 +575,20 @@ func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initU
 		if err = checkBaseConfigLists(data); err != nil {
 			return nil, err
 		}
+		var base string
+		if base, err = storedConfig(tx); err != nil {
+			return nil, err
+		}
 		err = s.SettingService.SaveConfig(tx, data)
 		if err != nil {
 			return nil, err
 		}
-		configData := make(json.RawMessage, len(data))
-		copy(configData, data)
-		restartWith = configData
+		var restart bool
+		if restart, err = s.applyRouting(tx, base, false); restart {
+			configData := make(json.RawMessage, len(data))
+			copy(configData, data)
+			restartWith = configData
+		}
 	case "settings":
 		remarkPrefix := s.SettingService.SubRemarkPrefix(tx)
 		err = s.SettingService.Save(tx, data)
@@ -610,6 +626,86 @@ func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initU
 	return objs, nil
 }
 
+// applyRouting brings a running core in line with a save, made in tx, that
+// changed the base config from base, and the routing tables when tables is
+// set. When nothing but what a routing reload replaces was changed -- the route
+// rules, the rule-sets, the DNS section -- the core gets the new routing in
+// place, before the commit, so that what it cannot load is refused. Otherwise
+// restart says the core has to be started again with the stored config once
+// the save is committed.
+func (s *ConfigService) applyRouting(tx *gorm.DB, base string, tables bool) (restart bool, err error) {
+	if !corePtr.IsRunning() {
+		// Saved either way: the start that follows the commit loads it.
+		return false, nil
+	}
+	newBase, err := storedConfig(tx)
+	if err != nil {
+		return false, err
+	}
+	if !tables && newBase == base {
+		return false, nil
+	}
+	if !routingOnlyChange(base, newBase) {
+		return true, nil
+	}
+	if err = s.reloadRouting(tx); err != nil && !corePtr.IsRunning() {
+		// The core stopped meanwhile; the start after the commit loads it.
+		return false, nil
+	}
+	return false, err
+}
+
+// reloadRouting gives the running core the routing stored in db.
+func (s *ConfigService) reloadRouting(db *gorm.DB) error {
+	if !corePtr.IsRunning() {
+		return nil
+	}
+	rawConfig, err := s.buildConfig(db, "")
+	if err != nil {
+		return err
+	}
+	if err = corePtr.ReloadRouting(*rawConfig); err != nil {
+		return common.NewErrorf("the core cannot load this: %v", err)
+	}
+	return nil
+}
+
+// routingOnlyChange tells whether two base configs differ in nothing but the
+// parts a routing reload replaces. Each is compared as GetConfig hands it to
+// the core: a remote rule-set that names no HTTP client makes it declare one,
+// and the HTTP clients are not among those parts.
+func routingOnlyChange(before string, after string) bool {
+	a, errA := nonRoutingPart(before)
+	b, errB := nonRoutingPart(after)
+	return errA == nil && errB == nil && a == b
+}
+
+func nonRoutingPart(base string) (string, error) {
+	var config SingBoxConfig
+	if err := json.Unmarshal([]byte(base), &config); err != nil {
+		return "", err
+	}
+	if err := ensureDefaultHTTPClient(&config); err != nil {
+		return "", err
+	}
+	raw, err := json.Marshal(config)
+	if err != nil {
+		return "", err
+	}
+	var generic map[string]any
+	if err = json.Unmarshal(raw, &generic); err != nil {
+		return "", err
+	}
+	delete(generic, "dns")
+	if route, ok := generic["route"].(map[string]any); ok {
+		delete(route, "rules")
+		delete(route, "rule_set")
+	}
+	// A map is written with its keys in order, at every depth.
+	canonical, err := json.Marshal(generic)
+	return string(canonical), err
+}
+
 // revertCore brings the running core back in line with the database when a
 // save that the core had already been given could not be committed. Left
 // alone, the core would go on with a change the operator was just told is not
@@ -629,6 +725,11 @@ func (s *ConfigService) revertCore(obj string, inboundIds []uint) {
 		}
 	case "tls", "inbounds", "outbounds", "services", "endpoints":
 		err = s.RestartCore()
+	case "rules", "dnsrules", "dnsservers", "config":
+		// The routing the core was given goes back to what is stored.
+		if err = s.reloadRouting(database.GetDB()); err != nil {
+			err = s.RestartCore()
+		}
 	}
 	if err != nil {
 		logger.Error("failed to revert core after a failed commit: ", err)

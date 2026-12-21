@@ -81,6 +81,22 @@ func (c *Core) CheckOptions(sbConfig []byte) error {
 	return opt.UnmarshalJSONContext(c.ctx, sbConfig)
 }
 
+// ReloadRouting gives the running core the route rules, rule-sets and DNS
+// section of sbConfig without restarting it (see routing.go). The rest of
+// sbConfig has to be what the core runs with. On an error the core keeps the
+// routing it had.
+func (c *Core) ReloadRouting(sbConfig []byte) error {
+	box, err := c.running()
+	if err != nil {
+		return err
+	}
+	var opt option.Options
+	if err := opt.UnmarshalJSONContext(c.ctx, sbConfig); err != nil {
+		return common.NewErrorf("unmarshal config: %v", err)
+	}
+	return box.ReloadRouting(opt)
+}
+
 // Start builds a box from the config and publishes it. The build and the start
 // run outside the lock -- they bind listeners and take seconds -- and only the
 // publish is locked, so a half-built box is never visible.

@@ -4,8 +4,10 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/alireza0/s-ui/core"
+	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/database/model"
 
 	"gorm.io/gorm"
@@ -383,5 +385,104 @@ func TestDefaultConfigComesWithItsRows(t *testing.T) {
 	var rules []any
 	if err := json.Unmarshal(built["route"]["rules"], &rules); err != nil || len(rules) != len(defaultRouteRules) {
 		t.Fatalf("rules: %v %v", rules, err)
+	}
+}
+
+// With the core running, a change to the rules, the DNS servers, the DNS rules
+// or the routing parts of the base config reaches it without a restart, and
+// what it cannot load is refused with nothing stored. A change to any other
+// part of the base config still restarts it.
+func TestRoutingSavesReloadTheRunningCore(t *testing.T) {
+	s := lifecycleService(t)
+	if err := s.SettingService.SetConfig(`{"log":{"level":"error"}}`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.StartCore(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.StopCore() })
+	box := corePtr.GetInstance()
+	save := func(obj, act string, data any) error {
+		_, err := s.Save(obj, act, mustJSON(t, data), "", "admin", "localhost", "")
+		return err
+	}
+	rules := func() int { return len(corePtr.GetInstance().Router().Rules()) }
+	sameBox := func(t *testing.T) {
+		t.Helper()
+		if corePtr.GetInstance() != box {
+			t.Fatal("the core was restarted")
+		}
+	}
+
+	if err := save("rules", "new", map[string]any{"name": "ads", "rule": map[string]any{"domain": []string{"ads.example"}, "action": "reject"}}); err != nil {
+		t.Fatal(err)
+	}
+	sameBox(t)
+	if rules() != 1 {
+		t.Fatalf("the core has %d rules", rules())
+	}
+	if err := save("rules", "new", map[string]any{"rule": map[string]any{"domain": []string{"x.example"}, "outbound": "nowhere"}}); err == nil {
+		t.Fatal("a rule naming an outbound that does not exist was saved")
+	}
+	var count int64
+	database.GetDB().Model(model.RouteRule{}).Count(&count)
+	if count != 1 || rules() != 1 {
+		t.Fatalf("a refused rule was kept: %d stored, %d in the core", count, rules())
+	}
+
+	if err := save("dnsservers", "new", map[string]any{"type": "local", "tag": "host"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := save("dnsrules", "new", map[string]any{"rule": map[string]any{"domain": []string{"a.example"}, "action": "route", "server": "host"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := save("dnsrules", "new", map[string]any{"rule": map[string]any{"domain": []string{"b.example"}, "action": "route", "server": "nowhere"}}); err == nil {
+		t.Fatal("a DNS rule naming a server that does not exist was saved")
+	}
+	if err := save("config", "set", map[string]any{"log": map[string]any{"level": "error"}, "dns": map[string]any{"final": "host"}}); err != nil {
+		t.Fatal(err)
+	}
+	sameBox(t)
+	if err := save("config", "set", map[string]any{"log": map[string]any{"level": "error"}, "dns": map[string]any{"final": "nowhere"}}); err == nil {
+		t.Fatal("a final DNS server that does not exist was saved")
+	}
+	sameBox(t)
+	if err := save("rules", "del", 1); err != nil {
+		t.Fatal(err)
+	}
+	sameBox(t)
+	if rules() != 0 {
+		t.Fatalf("the core still has %d rules", rules())
+	}
+
+	if err := save("config", "set", map[string]any{"log": map[string]any{"level": "warn"}, "dns": map[string]any{"final": "host"}}); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for corePtr.GetInstance() == box || corePtr.GetInstance() == nil {
+		if time.Now().After(deadline) {
+			t.Fatal("a change outside the routing did not restart the core")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestRoutingOnlyChange(t *testing.T) {
+	cases := []struct {
+		before, after string
+		want          bool
+	}{
+		{`{"dns":{"final":"a"}}`, `{"dns":{"final":"b","servers":[]}}`, true},
+		{`{"route":{"final":"x","rule_set":[]}}`, `{"route":{"final":"x","rule_set":[{"tag":"l","type":"local","path":"a"}]}}`, true},
+		{`{"route":{"final":"x"}}`, `{"route":{"final":"y"}}`, false},
+		{`{"log":{"level":"info"}}`, `{"log":{"level":"warn"}}`, false},
+		// the first remote rule-set without a client makes GetConfig declare one
+		{`{"route":{}}`, `{"route":{"rule_set":[{"tag":"r","type":"remote","url":"https://example.com/r.srs"}]}}`, false},
+		{`{"log":{"level":"info"},"dns":{}}`, `{"dns":{},"log":{"level":"info"}}`, true},
+	}
+	for _, tc := range cases {
+		if got := routingOnlyChange(tc.before, tc.after); got != tc.want {
+			t.Errorf("%s -> %s: got %v", tc.before, tc.after, got)
+		}
 	}
 }
