@@ -110,7 +110,7 @@ func TestDisabledClientLeavesEveryInbound(t *testing.T) {
 				t.Fatal("the inbound is up without a single enabled client")
 			}
 
-			configs, err := s.GetAllConfig(db)
+			configs, err := s.GetAllConfig(db, 0)
 			if err != nil {
 				t.Fatal(err)
 			}

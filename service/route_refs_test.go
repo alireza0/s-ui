@@ -104,12 +104,12 @@ func TestRouteReferencesPreferredBy(t *testing.T) {
 		{"free", "", false},
 	}
 	for _, tc := range cases {
-		refs, held, err := routeReferences(db, tc.tag)
+		use, err := routeReferences(db, tc.tag)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if strings.Join(refs, ", ") != tc.refs || held != tc.held {
-			t.Errorf("%s: got %v held=%v, want [%s] held=%v", tc.tag, refs, held, tc.refs, tc.held)
+		if strings.Join(use.refs, ", ") != tc.refs || use.held != tc.held {
+			t.Errorf("%s: got %v held=%v, want [%s] held=%v", tc.tag, use.refs, use.held, tc.refs, tc.held)
 		}
 	}
 

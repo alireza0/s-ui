@@ -122,15 +122,11 @@ func (s *SettingService) GetAllSetting() (*map[string]string, error) {
 
 	for key, defaultValue := range defaultValueMap {
 		if _, exists := allSetting[key]; !exists {
-			// The default base config names the default DNS servers, so the
-			// tables go back to the defaults with it: on a new installation
-			// and after the settings were reset.
 			if key == "config" {
-				if err = resetRouting(db); err != nil {
-					return nil, err
-				}
+				err = s.ensureConfig()
+			} else {
+				err = s.saveSetting(key, defaultValue)
 			}
-			err = s.saveSetting(key, defaultValue)
 			if err != nil {
 				return nil, err
 			}
@@ -155,6 +151,23 @@ func (s *SettingService) GetAllSetting() (*map[string]string, error) {
 	}
 
 	return &allSetting, nil
+}
+
+// ensureConfig stores the default base config when none is stored: on a new
+// installation and after the settings were reset. It names the default DNS
+// servers, so the routing tables go back to the defaults with it, in the same
+// transaction: of two callers at once only one finds it missing.
+func (s *SettingService) ensureConfig() error {
+	return database.GetDB().Transaction(func(tx *gorm.DB) error {
+		_, stored, err := storedConfigRow(tx)
+		if err != nil || stored {
+			return err
+		}
+		if err = resetRouting(tx); err != nil {
+			return err
+		}
+		return tx.Create(&model.Setting{Key: "config", Value: defaultValueMap["config"]}).Error
+	})
 }
 
 func (s *SettingService) ResetSettings() error {

@@ -29,6 +29,18 @@ func routingConfig(port int, rules string, dns string) []byte {
 	}`, dns, port, rules))
 }
 
+// ReloadRouting prepares and applies a routing in one go.
+func (c *Core) ReloadRouting(config []byte) error {
+	prepared, err := c.PrepareRouting(config)
+	if err != nil {
+		return err
+	}
+	if !prepared.Apply() {
+		return errBoxClosing
+	}
+	return nil
+}
+
 // tunnel opens a CONNECT tunnel through the mixed inbound to target.
 func tunnel(t *testing.T, port int, target string) (net.Conn, *bufio.Reader) {
 	t.Helper()
@@ -162,7 +174,7 @@ func TestReloadRoutingReplacesDNS(t *testing.T) {
 	c := NewCore()
 	t.Cleanup(func() { _ = c.Stop() })
 	port := freePort(t)
-	if err := c.Start(routingConfig(port, `[]`, `{"servers": [{"type": "local", "tag": "a"}]}`)); err != nil {
+	if err := c.Start(routingConfig(port, `[]`, `{"servers": [{"type": "local", "tag": "a"}, {"type": "local", "tag": "z"}]}`)); err != nil {
 		t.Fatalf("start: %v", err)
 	}
 	box := c.GetInstance()
@@ -351,9 +363,10 @@ func TestReloadRoutingAsksForARestart(t *testing.T) {
 		t.Error("the generation was replaced")
 	}
 	for config, want := range map[string]bool{
-		`{"inbounds": [{"type": "tun", "tag": "t", "address": "172.19.0.1/30"}]}`:                               false,
-		`{"inbounds": [{"type": "tun", "tag": "t", "address": "172.19.0.1/30", "route_address_set": ["geo"]}]}`: true,
-		`{"dns": {"servers": [{"type": "udp", "tag": "u", "server": "1.1.1.1"}]}}`:                              false,
+		`{"inbounds": [{"type": "tun", "tag": "t", "address": "172.19.0.1/30"}]}`:                                        false,
+		`{"inbounds": [{"type": "tun", "tag": "t", "address": "172.19.0.1/30", "route_address_set": ["geo"]}]}`:          true,
+		`{"route": {"rules": [{"type": "logical", "mode": "or", "rules": [{"wifi_ssid": ["x"]}], "action": "reject"}]}}`: true,
+		`{"dns": {"servers": [{"type": "udp", "tag": "u", "server": "1.1.1.1"}]}}`:                                       false,
 	} {
 		var options option.Options
 		if err := options.UnmarshalJSONContext(c.ctx, []byte(config)); err != nil {

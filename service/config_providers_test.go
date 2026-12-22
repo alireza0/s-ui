@@ -52,7 +52,7 @@ func TestGetConfigEmitsCertificateProviders(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	raw, err := (&ConfigService{}).GetConfig("")
+	raw, err := (&ConfigService{}).GetConfig()
 	if err != nil {
 		t.Fatal(err)
 	}

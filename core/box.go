@@ -109,6 +109,21 @@ func Context(
 	return ctx
 }
 
+// releaseEndpoints closes endpoints that were made and never started. A
+// userspace network stack runs from the moment its endpoint is made, and the
+// endpoint only registers the close of it in the first stage of its start,
+// which does nothing else.
+func releaseEndpoints(ctx context.Context, endpoints *manager.EndpointManager, logger log.ContextLogger) {
+	for _, endpoint := range endpoints.Endpoints() {
+		switch endpoint.Type() {
+		case C.TypeWireGuard, C.TypeOpenConnect, C.TypeOpenVPNClient, C.TypeOpenVPNServer:
+			scope := adapter.NewScope(ctx, logger)
+			_ = endpoint.Start(adapter.StartStateInitialize, scope)
+			_ = scope.Close()
+		}
+	}
+}
+
 func NewBox(options Options) (*Box, error) {
 	createdAt := time.Now()
 	ctx := options.Context
@@ -220,6 +235,12 @@ func NewBox(options Options) (*Box, error) {
 	}
 	router := &routerProxy{routing}
 	dnsRouter := &dnsRouterProxy{routing}
+	built := false
+	defer func() {
+		if !built {
+			releaseEndpoints(ctx, endpointManager, logFactory.Logger())
+		}
+	}()
 	serviceManager := manager.NewServiceManager(logFactory.NewLogger("service"), serviceRegistry)
 	certificateProviderManager := boxCertificate.NewManager(certificateProviderRegistry)
 	service.MustRegister[adapter.EndpointManager](ctx, endpointManager)
@@ -243,7 +264,7 @@ func NewBox(options Options) (*Box, error) {
 	service.MustRegister[adapter.HTTPClientManager](ctx, httpClientManager)
 	httpClientService := adapter.LifecycleService(httpClientManager)
 	service.MustRegister[adapter.Router](ctx, router)
-	firstRouting, err := routing.builder.build(options.Options)
+	firstRouting, err := routing.builder.build(options.Options, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -257,7 +278,8 @@ func NewBox(options Options) (*Box, error) {
 		if experimentalOptions.ClashAPI != nil {
 			clashDefaultMode = experimentalOptions.ClashAPI.DefaultMode
 		}
-		clashMode := clashmode.NewManager(ctx, logFactory.NewLogger("clash-mode"), clashDefaultMode, clashmode.CalculateModeList(options.Options))
+		clashMode := clashmode.NewManager(ctx, logFactory.NewLogger("clash-mode"), clashDefaultMode, firstRouting.clashModes)
+		routing.hasClashMode, routing.clashModes = true, firstRouting.clashModes
 		service.MustRegisterPtr(ctx, clashMode)
 		internalServices = append(internalServices, clashMode)
 	}
@@ -458,6 +480,7 @@ func NewBox(options Options) (*Box, error) {
 	}
 	router.AppendTracker(sessionTracker)
 
+	built = true
 	return &Box{
 		network:             networkManager,
 		endpoint:            endpointManager,
@@ -572,6 +595,7 @@ func (s *Box) preStart() error {
 		boxComponent{"network", s.network},
 		boxComponent{"connection", s.connection},
 		boxComponent{s.httpClientService.Name(), s.httpClientService},
+		boxComponent{partHTTP, s.parts[partHTTP]},
 		boxComponent{partRouter, s.parts[partRouter]},
 		boxComponent{partDNSRouter, s.parts[partDNSRouter]},
 	)
@@ -699,11 +723,12 @@ func (s *Box) CloseIdleConnections() {
 	s.routing.current().reference.CloseIdleConnections()
 }
 
-// ReloadRouting puts route rules, rule-sets and a DNS section built from
-// options in place of the ones in use, without a restart. Everything else in
-// options is ignored: the caller makes sure nothing else changed.
-func (s *Box) ReloadRouting(options option.Options) error {
-	return s.routing.reload(options)
+// PrepareRouting starts route rules, rule-sets and a DNS section built from
+// options beside the ones in use, for Apply to switch to without a restart.
+// Everything else in options is ignored: the caller makes sure nothing else
+// changed.
+func (s *Box) PrepareRouting(options option.Options) (*PreparedRouting, error) {
+	return s.routing.prepare(options)
 }
 
 func (s *Box) LogFactory() log.Factory {

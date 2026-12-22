@@ -53,10 +53,10 @@ func TestRestartCoreRefusedInMaintenance(t *testing.T) {
 
 // A base config change restarts the core with the new config. In maintenance
 // the config is still saved; it just does not take effect yet.
-func TestRestartCoreWithConfigStopsAtMaintenance(t *testing.T) {
+func TestRestartWithStoredStopsAtMaintenance(t *testing.T) {
 	s := maintenanceService(t, true)
-	if err := s.restartCoreWithConfig([]byte(`{"log":{"level":"info"}}`)); err != nil {
-		t.Fatalf("restartCoreWithConfig: %v", err)
+	if err := s.restartWithStored(); err != nil {
+		t.Fatalf("restartWithStored: %v", err)
 	}
 }
 

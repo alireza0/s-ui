@@ -43,11 +43,12 @@ func (a *ApiService) LoadData(c *gin.Context) {
 
 func (a *ApiService) getData(c *gin.Context) (interface{}, error) {
 	data := make(map[string]interface{}, 0)
-	lu := c.Query("lu")
-	isUpdated, err := a.ConfigService.CheckChanges(lu)
+	// time is what the page sends back as lu.
+	isUpdated, current, err := a.ConfigService.CheckChanges(c.Query("lu"))
 	if err != nil {
 		return "", err
 	}
+	data["time"] = current
 	onlines, err := a.StatsService.GetOnlines()
 
 	// Carried on every poll so the panel can keep saying the core is down on
@@ -143,7 +144,11 @@ func (a *ApiService) getData(c *gin.Context) (interface{}, error) {
 }
 
 func (a *ApiService) LoadPartialData(c *gin.Context, objs []string) error {
-	data := make(map[string]interface{}, 0)
+	return a.loadPartial(c, objs, map[string]interface{}{})
+}
+
+// loadPartial adds the objects to data and sends it.
+func (a *ApiService) loadPartial(c *gin.Context, objs []string, data map[string]interface{}) error {
 	id := c.Query("id")
 
 	for _, obj := range objs {
@@ -420,7 +425,11 @@ func (a *ApiService) Save(c *gin.Context, loginUser string) {
 		jsonMsg(c, "save", err)
 		return
 	}
-	err = a.LoadPartialData(c, objs)
+	answer := map[string]interface{}{}
+	if seen, ok := a.ConfigService.SeenAfterSave(c.Request.FormValue("lu")); ok {
+		answer["time"] = seen
+	}
+	err = a.loadPartial(c, objs, answer)
 	if err != nil {
 		jsonMsg(c, obj, err)
 	}
@@ -493,7 +502,7 @@ func (a *ApiService) ImportDb(c *gin.Context) {
 	}
 	// Every open page now holds data the restore replaced: make their next
 	// poll fetch it all again. The restart keeps this process (#1374).
-	service.LastUpdate = time.Now().Unix()
+	service.MarkUpdated()
 	result := gin.H{"clearedTls": cleared}
 	// The backup brings its own port, path, domain and certificates, so after
 	// the restart the panel may answer somewhere else. Say where, so the page
@@ -576,7 +585,7 @@ func (a *ApiService) DeleteToken(c *gin.Context) {
 }
 
 func (a *ApiService) GetSingboxConfig(c *gin.Context) {
-	rawConfig, err := a.ConfigService.GetConfig("")
+	rawConfig, err := a.ConfigService.GetConfig()
 	if err != nil {
 		c.Status(400)
 		c.Writer.WriteString(err.Error())

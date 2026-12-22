@@ -81,20 +81,40 @@ func (c *Core) CheckOptions(sbConfig []byte) error {
 	return opt.UnmarshalJSONContext(c.ctx, sbConfig)
 }
 
-// ReloadRouting gives the running core the route rules, rule-sets and DNS
-// section of sbConfig without restarting it (see routing.go). The rest of
-// sbConfig has to be what the core runs with. On an error the core keeps the
-// routing it had.
-func (c *Core) ReloadRouting(sbConfig []byte) error {
-	box, err := c.running()
-	if err != nil {
-		return err
-	}
+// CheckConfig builds everything the config describes and starts none of it. It
+// finds what CheckOptions cannot: a tag that names nothing, wherever it is, and
+// a part that cannot be made without another. Nothing is dialled or listened on.
+func (c *Core) CheckConfig(sbConfig []byte) error {
 	var opt option.Options
 	if err := opt.UnmarshalJSONContext(c.ctx, sbConfig); err != nil {
 		return common.NewErrorf("unmarshal config: %v", err)
 	}
-	return box.ReloadRouting(opt)
+	ctx, cancel := context.WithCancel(service.ExtendContext(c.ctx))
+	defer cancel()
+	box, err := NewBox(Options{Context: ctx, Options: opt})
+	if err != nil {
+		return err
+	}
+	err = checkReferences(box, opt, sbConfig)
+	releaseEndpoints(ctx, box.endpoint, box.logger)
+	_ = box.Close()
+	return err
+}
+
+// PrepareRouting starts the route rules, rule-sets and DNS section of sbConfig
+// beside those the running core uses (see routing.go). The rest of sbConfig has
+// to be what the core runs with. The core is not changed until the result is
+// applied.
+func (c *Core) PrepareRouting(sbConfig []byte) (*PreparedRouting, error) {
+	box, err := c.running()
+	if err != nil {
+		return nil, err
+	}
+	var opt option.Options
+	if err := opt.UnmarshalJSONContext(c.ctx, sbConfig); err != nil {
+		return nil, common.NewErrorf("unmarshal config: %v", err)
+	}
+	return box.PrepareRouting(opt)
 }
 
 // Start builds a box from the config and publishes it. The build and the start

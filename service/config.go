@@ -1,10 +1,13 @@
 package service
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/alireza0/s-ui/core"
@@ -17,8 +20,7 @@ import (
 )
 
 var (
-	LastUpdate int64
-	corePtr    *core.Core
+	corePtr *core.Core
 
 	// Serialises whole start/stop/restart/maintenance sequences, not just a
 	// flag: corePtr.IsRunning() is false for the seconds a start takes.
@@ -74,33 +76,29 @@ func NewConfigService(core *core.Core) *ConfigService {
 	return &ConfigService{}
 }
 
-// GetConfig builds the whole sing-box config: the base config given, or the
-// stored one when data is empty, with the objects the tables hold put in.
-func (s *ConfigService) GetConfig(data string) (*[]byte, error) {
-	return s.buildConfig(database.GetDB(), data)
+// GetConfig builds the whole sing-box config: the stored base config with the
+// objects the tables hold put in.
+func (s *ConfigService) GetConfig() (*[]byte, error) {
+	db := database.GetDB()
+	routing, err := loadRouting(db)
+	if err != nil {
+		return nil, err
+	}
+	return s.buildConfig(db, routing, 0)
 }
 
-func (s *ConfigService) buildConfig(db *gorm.DB, data string) (*[]byte, error) {
-	var err error
-	// With no config stored yet the default one stands in, and it names the
-	// default DNS servers: the default rows go with it, whatever the tables
-	// hold. Storing the default config puts the same rows in the tables.
-	defaultRows := false
-	if len(data) == 0 {
-		var stored bool
-		data, stored, err = storedConfigRow(db)
-		if err != nil {
-			return nil, err
-		}
-		defaultRows = !stored
-	}
+// buildConfig puts the objects stored in db into the base config and the lists
+// of routing. With maxUsers it gives each inbound no more users than that. One
+// is enough to tell whether the core can build the config, and to build it
+// with thousands takes seconds.
+func (s *ConfigService) buildConfig(db *gorm.DB, routing *storedRouting, maxUsers int) (*[]byte, error) {
 	singboxConfig := SingBoxConfig{}
-	err = json.Unmarshal([]byte(data), &singboxConfig)
+	err := json.Unmarshal([]byte(routing.base), &singboxConfig)
 	if err != nil {
 		return nil, err
 	}
 
-	singboxConfig.Inbounds, err = s.InboundService.GetAllConfig(db)
+	singboxConfig.Inbounds, err = s.InboundService.GetAllConfig(db, maxUsers)
 	if err != nil {
 		return nil, err
 	}
@@ -116,16 +114,7 @@ func (s *ConfigService) buildConfig(db *gorm.DB, data string) (*[]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	var lists *routingLists
-	if defaultRows {
-		lists, err = defaultRoutingLists()
-	} else {
-		lists, err = loadRoutingLists(db)
-	}
-	if err != nil {
-		return nil, err
-	}
-	if err = lists.apply(&singboxConfig); err != nil {
+	if err = routing.lists.apply(&singboxConfig); err != nil {
 		return nil, err
 	}
 	if err = ensureDefaultHTTPClient(&singboxConfig); err != nil {
@@ -281,7 +270,7 @@ func (s *ConfigService) startCoreLocked(bypassCooldown bool) error {
 
 	logger.Info("starting core")
 	takeMissedUsers() // covered by the GetConfig that follows
-	rawConfig, err := s.GetConfig("")
+	rawConfig, err := s.GetConfig()
 	if err != nil {
 		return err
 	}
@@ -342,15 +331,28 @@ func (s *ConfigService) RestartCore() error {
 	return s.startCoreLocked(true)
 }
 
-func (s *ConfigService) restartCoreWithConfig(config json.RawMessage) error {
-	if !lifecycleMu.TryLock() {
-		// Whatever is starting was given a config older than the one just
-		// saved, and may be stuck on a server this save took out. Cancel it;
-		// the watchdog brings the core up with the stored config.
-		corePtr.CancelStart()
+// restartPending is set while a restartWithStored waits for its turn.
+var restartPending atomic.Bool
+
+// restartWithStored restarts the core with the config a save has just stored.
+// It waits for a start or stop that is under way, so it is not for a caller
+// that somebody waits on.
+func (s *ConfigService) restartWithStored() error {
+	if !restartPending.CompareAndSwap(false, true) {
+		// The one that waits reads the config when its turn comes, this save
+		// included.
 		return nil
 	}
+	for !lifecycleMu.TryLock() {
+		// Whatever is starting was given a config older than the one just
+		// saved, and may be stuck on a server this save took out. It is
+		// cancelled until it gives up: a start that is still building its
+		// box cannot be yet.
+		corePtr.CancelStart()
+		time.Sleep(50 * time.Millisecond)
+	}
 	defer lifecycleMu.Unlock()
+	restartPending.Store(false)
 
 	if s.inMaintenance() {
 		// The config is saved either way; it takes effect when the core is
@@ -365,7 +367,7 @@ func (s *ConfigService) restartCoreWithConfig(config json.RawMessage) error {
 		}
 	}
 	takeMissedUsers() // covered by the GetConfig that follows
-	rawConfig, err := s.GetConfig(string(config))
+	rawConfig, err := s.GetConfig()
 	if err != nil {
 		logger.Error("restart sing-box err (get config):", err.Error())
 		return err
@@ -446,24 +448,54 @@ func (s *ConfigService) CheckOutbound(tag string, link string) core.CheckOutboun
 // the caller's page was loaded with; a config save from a stale page is refused.
 func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initUsers string, loginUser string, hostname string, configBase string) (saved []string, err error) {
 	var objs []string = []string{obj}
-	// Set when the config object changed, or when the edited endpoint is one
-	// the route holds. The restart waits for the commit, or a later rollback
-	// leaves the core running a config that was never saved.
-	var restartWith json.RawMessage
+	// Set when the core has to be started again with what this save stores. The
+	// restart waits for the commit, or a later rollback leaves the core running
+	// a config that was never saved.
+	restart := false
 	// Ids of the inbounds that were given new users inside the transaction.
 	// A rollback does not reach the core, so when the save does not commit
 	// they have to be set back to the users that are stored.
 	var pushedUsers []uint
-	// Set once the running core routes by what this save stored.
-	var routingApplied bool
 	// The inbounds whose users this save changed, and the core instance that
 	// was there to receive them when the save began (nil if none was).
 	var inboundIds []uint
 	box := corePtr.GetInstance()
+	// The routing this save leads to, up and waiting beside the one in use.
+	var plan routingPlan
+	if isRoutingObject(obj) {
+		// Held to the end of the save: what was prepared has to be what is
+		// stored, and what is stored last what the core ends up with.
+		routingMu.Lock()
+		defer routingMu.Unlock()
+		// After a reset of the settings the defaults stand in for a config
+		// that is not stored. They are stored before something is added to
+		// them, or storing them later would take that away again.
+		if err = s.SettingService.ensureConfig(); err != nil {
+			return nil, err
+		}
+		if plan, err = s.planRouting(obj, act, data, configBase); err != nil {
+			return nil, err
+		}
+	}
+
+	// Set when the routing of the running core has to be built again with what
+	// this save stores.
+	reload := false
+	if act == "edit" && (obj == "outbounds" || obj == "endpoints") {
+		if err = s.checkEdit(obj, data); err != nil {
+			return nil, err
+		}
+	}
 
 	db := database.GetDB()
 	tx := db.Begin()
 	defer func() {
+		committed := false
+		defer func() {
+			if plan.prepared != nil && !committed {
+				plan.prepared.Discard()
+			}
+		}()
 		// A panic leaves err nil, which would otherwise commit a half-applied
 		// transaction while gin tells the operator the save failed.
 		if r := recover(); r != nil {
@@ -474,9 +506,6 @@ func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initU
 		if err != nil {
 			tx.Rollback()
 			s.InboundService.RestoreInboundsUsers(pushedUsers)
-			if routingApplied {
-				s.revertCore(obj, nil)
-			}
 			return
 		}
 		if cErr := tx.Commit().Error; cErr != nil {
@@ -490,6 +519,13 @@ func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initU
 			s.revertCore(obj, nil)
 			return
 		}
+		committed = true
+		MarkUpdated()
+		if plan.prepared != nil && !plan.prepared.Apply() {
+			// The core it was prepared for is gone, and the one that took its
+			// place may have been given the config from before the commit.
+			restart = true
+		}
 		// The push in the transaction reached no core, or one replaced since,
 		// and a core that was starting may have loaded the pre-commit users.
 		if len(inboundIds) > 0 && (box == nil || box != corePtr.GetInstance()) {
@@ -497,16 +533,20 @@ func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initU
 				logger.Error("unable to update inbound users: ", uErr)
 			}
 		}
-		if restartWith != nil {
+		if restart || reload && corePtr.IsRunning() {
 			// Detached: a restart takes seconds and this is an HTTP handler.
 			// The recover is required -- a panic here is outside gin's reach.
 			go func() {
 				defer func() {
 					if r := recover(); r != nil {
-						logger.Error("panic while restarting core with new config: ", r)
+						logger.Error("panic while giving the core its new config: ", r)
 					}
 				}()
-				_ = s.restartCoreWithConfig(restartWith)
+				if restart {
+					_ = s.restartWithStored()
+				} else {
+					s.reloadWithStored()
+				}
 			}()
 			return
 		}
@@ -534,71 +574,39 @@ func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initU
 		err = s.InboundService.Save(tx, act, data, initUsers, hostname)
 		objs = append(objs, "clients")
 	case "outbounds":
+		var use tagUse
+		if act == "edit" {
+			if _, use, err = useOfEdited(tx, model.Outbound{}, data); err != nil {
+				return nil, err
+			}
+		}
 		err = s.OutboundService.Save(tx, act, data)
+		reload, restart = use.routing, use.box
 	case "services":
+		if act == "edit" {
+			if restart, err = editedServiceIsHeld(tx, data); err != nil {
+				return nil, err
+			}
+		}
 		err = s.ServicesService.Save(tx, act, data)
 	case "endpoints":
-		held := false
+		var use tagUse
 		if act == "edit" {
-			held, err = s.EndpointService.heldByRoute(tx, data)
-			if err != nil {
+			if _, use, err = useOfEdited(tx, model.Endpoint{}, data); err != nil {
 				return nil, err
 			}
 		}
 		err = s.EndpointService.Save(tx, act, data)
-		if err == nil && held {
-			// The running core was not given this edit. An empty config
-			// means the stored one: the core starts again with that.
-			restartWith = json.RawMessage{}
-		}
-	case "rules", "dnsrules", "dnsservers":
-		var base string
-		if base, err = storedConfig(tx); err != nil {
+		// The running core is not given the edit of an endpoint that is held.
+		reload, restart = use.routing, use.held
+	case "rules", "dnsrules", "dnsservers", "config":
+		if objs, err = s.saveRouting(tx, obj, act, data, configBase); err != nil {
 			return nil, err
 		}
-		switch {
-		case obj == "rules" && act == "import":
-			err = s.RouteRuleService.Import(tx, data)
-			objs = append(objs, "config")
-		case obj == "rules":
-			err = s.RouteRuleService.Save(tx, act, data)
-		case obj == "dnsrules":
-			err = s.DnsRuleService.Save(tx, act, data)
-		default:
-			err = s.DnsServerService.Save(tx, act, data)
-		}
-		if err != nil {
+		if err = s.confirmPlan(tx, plan); err != nil {
 			return nil, err
 		}
-		var restart bool
-		restart, err = s.applyRouting(tx, base, true)
-		routingApplied = err == nil && !restart
-		if restart {
-			restartWith = json.RawMessage{}
-		}
-	case "config":
-		if err = s.SettingService.checkConfigBase(tx, configBase); err != nil {
-			return nil, err
-		}
-		if err = checkBaseConfigLists(data); err != nil {
-			return nil, err
-		}
-		var base string
-		if base, err = storedConfig(tx); err != nil {
-			return nil, err
-		}
-		err = s.SettingService.SaveConfig(tx, data)
-		if err != nil {
-			return nil, err
-		}
-		var restart bool
-		restart, err = s.applyRouting(tx, base, false)
-		routingApplied = err == nil && !restart
-		if restart {
-			configData := make(json.RawMessage, len(data))
-			copy(configData, data)
-			restartWith = configData
-		}
+		restart = plan.restart
 	case "settings":
 		remarkPrefix := s.SettingService.SubRemarkPrefix(tx)
 		err = s.SettingService.Save(tx, data)
@@ -631,67 +639,365 @@ func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initU
 		return nil, err
 	}
 
-	LastUpdate = time.Now().Unix()
-
 	return objs, nil
 }
 
-// applyRouting brings a running core in line with a save, made in tx, that
-// changed the base config from base, and the routing tables when tables is
-// set. When nothing but what a routing reload replaces was changed -- the route
-// rules, the rule-sets, the DNS section -- the core gets the new routing in
-// place, before the commit, so that what it cannot load is refused. Otherwise
-// restart says the core has to be started again with the stored config once
-// the save is committed.
-func (s *ConfigService) applyRouting(tx *gorm.DB, base string, tables bool) (restart bool, err error) {
-	if !corePtr.IsRunning() {
-		// Saved either way: the start that follows the commit loads it.
-		return false, nil
+// routingMu keeps the saves that change the routing apart. They prepare their
+// routing before they open the transaction that stores it.
+var routingMu sync.Mutex
+
+func isRoutingObject(obj string) bool {
+	switch obj {
+	case "rules", "dnsrules", "dnsservers", "config":
+		return true
 	}
-	newBase, err := storedConfig(tx)
-	if err != nil {
-		return false, err
-	}
-	if !tables && newBase == base {
-		return false, nil
-	}
-	if !routingOnlyChange(base, newBase) {
-		return true, nil
-	}
-	err = s.reloadRouting(tx)
-	if errors.Is(err, core.ErrRestartNeeded) {
-		return true, nil
-	}
-	if err != nil && !corePtr.IsRunning() {
-		// The core stopped meanwhile; the start after the commit loads it.
-		return false, nil
-	}
-	return false, err
+	return false
 }
 
-// reloadRouting gives the running core the routing stored in db.
-func (s *ConfigService) reloadRouting(db *gorm.DB) error {
-	if !corePtr.IsRunning() {
+// saveRouting stores a change of a routing object in tx, and names the objects
+// the caller has to load again.
+func (s *ConfigService) saveRouting(tx *gorm.DB, obj string, act string, data json.RawMessage, configBase string) ([]string, error) {
+	switch {
+	case obj == "rules" && act == "import":
+		return []string{obj, "config"}, s.RouteRuleService.Import(tx, data)
+	case obj == "rules":
+		return []string{obj}, s.RouteRuleService.Save(tx, act, data)
+	case obj == "dnsrules":
+		return []string{obj}, s.DnsRuleService.Save(tx, act, data)
+	case obj == "dnsservers":
+		return []string{obj}, s.DnsServerService.Save(tx, act, data)
+	}
+	if err := s.SettingService.checkConfigBase(tx, configBase); err != nil {
+		return nil, err
+	}
+	if err := checkBaseConfigLists(data); err != nil {
+		return nil, err
+	}
+	return []string{obj}, s.SettingService.SaveConfig(tx, data)
+}
+
+// routingPlan is how a save of a routing object reaches the core once it is
+// committed. With neither restart nor prepared set the core has nothing to be
+// told.
+type routingPlan struct {
+	// restart starts the core again with the stored config
+	restart bool
+	// prepared is applied to the running core
+	prepared *core.PreparedRouting
+	// before and after are the routing without the save and with it, objects
+	// what else the config was made of when it was checked.
+	before, after *storedRouting
+	objects       savedObjects
+}
+
+// planRouting tries the save out in a transaction it rolls back, checks that
+// the core can start with the outcome, and when the change is one the running
+// core can take in place -- the route rules, the rule-sets, the DNS section --
+// prepares the new routing. All that is done here, ahead of the transaction
+// that counts: a rule-set may have to be downloaded, or read from a file of a
+// million lines. SQLite has one writer, and every other save and the traffic
+// accounting would wait for it.
+func (s *ConfigService) planRouting(obj string, act string, data json.RawMessage, configBase string) (routingPlan, error) {
+	var plan routingPlan
+	err := func() (err error) {
+		tx := database.GetDB().Begin()
+		if tx.Error != nil {
+			return tx.Error
+		}
+		defer tx.Rollback()
+		if plan.before, err = loadRouting(tx); err != nil {
+			return err
+		}
+		if _, err = s.saveRouting(tx, obj, act, data, configBase); err != nil {
+			return err
+		}
+		plan.after, err = loadRouting(tx)
+		return err
+	}()
+	if err != nil {
+		return routingPlan{}, err
+	}
+	changed := !plan.before.equal(plan.after)
+	running := corePtr.IsRunning()
+	if running && !changed {
+		// Only a name, say.
+		return plan, nil
+	}
+	db := database.GetDB()
+	// Read ahead of the config: a change that comes in between is noticed.
+	if plan.objects, err = s.loadObjects(db); err != nil {
+		return routingPlan{}, err
+	}
+	rawConfig, err := s.checkStart(db, plan)
+	if err != nil {
+		return routingPlan{}, err
+	}
+	if !running {
+		// A start may be under way, with the config from before this save. The
+		// restart ends it, and does nothing while the core is held stopped.
+		plan.restart = true
+		return plan, nil
+	}
+	plan.prepared, err = corePtr.PrepareRouting(rawConfig)
+	if errors.Is(err, core.ErrRestartNeeded) || err != nil && !corePtr.IsRunning() {
+		plan.restart = true
+		return plan, nil
+	}
+	if err != nil {
+		return routingPlan{}, common.NewErrorf("the core cannot load this: %v", err)
+	}
+	if !routingOnlyChange(plan.before.base, plan.after.base) {
+		// The rest needs a restart. The routing was only tried out, so that it
+		// is not the restart that finds out it does not work.
+		plan.prepared.Discard()
+		plan.prepared, plan.restart = nil, true
+	}
+	return plan, nil
+}
+
+// checkStart refuses a plan the core could not start with. The routing in use
+// says nothing about the rest: an inbound, an endpoint or a service may need a
+// DNS server or a rule-set this save takes away, and the core would only find
+// out at its next start, whenever that is. It returns the config it checked,
+// which has one user per inbound.
+func (s *ConfigService) checkStart(db *gorm.DB, plan routingPlan) ([]byte, error) {
+	rawConfig, err := s.buildConfig(db, plan.after, 1)
+	if err != nil {
+		return nil, err
+	}
+	return *rawConfig, checkStartable(*rawConfig, func() (*[]byte, error) { return s.buildConfig(db, plan.before, 1) })
+}
+
+// checkStartable refuses a config the core could not start with. What was wrong
+// before the save already is let through: a config with more than one fault has
+// to be mended one save at a time.
+func checkStartable(rawConfig []byte, before func() (*[]byte, error)) error {
+	err := corePtr.CheckConfig(rawConfig)
+	if err == nil {
 		return nil
 	}
-	rawConfig, err := s.buildConfig(db, "")
-	if err != nil {
-		return err
+	rawBefore, bErr := before()
+	if bErr != nil {
+		return bErr
 	}
-	err = corePtr.ReloadRouting(*rawConfig)
-	if errors.Is(err, core.ErrRestartNeeded) {
-		return err
+	if added := core.NewError(corePtr.CheckConfig(*rawBefore), err); added != nil {
+		return common.NewErrorf("the core cannot start with this: %v", added)
 	}
-	if err != nil {
-		return common.NewErrorf("the core cannot load this: %v", err)
-	}
+	logger.Warning("the stored config has a fault: ", err)
 	return nil
 }
 
+// checkEdit refuses an edit of an outbound or an endpoint that the core could
+// not start with, say because a DNS server cannot dial through what the
+// outbound is about to become. Only one that something looks up at the start is
+// checked. Like planRouting it keeps out of the transaction that counts.
+func (s *ConfigService) checkEdit(obj string, data json.RawMessage) error {
+	var edited []byte
+	var table any
+	var newTag string
+	var err error
+	if obj == "outbounds" {
+		var outbound model.Outbound
+		if err = outbound.UnmarshalJSON(data); err == nil {
+			err = checkServerPorts(outbound.Options)
+		}
+		if err == nil {
+			edited, err = outbound.MarshalJSON()
+		}
+		table, newTag = model.Outbound{}, outbound.Tag
+	} else {
+		var endpoint model.Endpoint
+		if err = endpoint.UnmarshalJSON(data); err == nil {
+			edited, err = endpoint.MarshalJSON()
+		}
+		table, newTag = model.Endpoint{}, endpoint.Tag
+	}
+	if err != nil {
+		return err
+	}
+	db := database.GetDB()
+	tag, use, err := useOfEdited(db, table, data)
+	if err != nil || tag != newTag || !use.routing && !use.held {
+		// The save itself refuses to rename something that is in use.
+		return err
+	}
+	routing, err := loadRouting(db)
+	if err != nil {
+		return err
+	}
+	before, err := s.buildConfig(db, routing, 1)
+	if err != nil {
+		return err
+	}
+	after, err := replaceTagged(*before, obj, tag, edited)
+	if err != nil {
+		return err
+	}
+	return checkStartable(after, func() (*[]byte, error) { return before, nil })
+}
+
+// replaceTagged puts item in the place of the one with the tag in a list of the
+// config.
+func replaceTagged(rawConfig []byte, list string, tag string, item []byte) ([]byte, error) {
+	var config map[string]json.RawMessage
+	if err := json.Unmarshal(rawConfig, &config); err != nil {
+		return nil, err
+	}
+	var items []json.RawMessage
+	if err := json.Unmarshal(config[list], &items); err != nil {
+		return nil, err
+	}
+	for i := range items {
+		var named struct {
+			Tag string `json:"tag"`
+		}
+		if json.Unmarshal(items[i], &named) == nil && named.Tag == tag {
+			items[i] = item
+		}
+	}
+	replaced, err := json.Marshal(items)
+	if err != nil {
+		return nil, err
+	}
+	config[list] = replaced
+	return json.Marshal(config)
+}
+
+// reloadWithStored has the running core build its routing again from what is
+// stored.
+func (s *ConfigService) reloadWithStored() {
+	err := func() error {
+		routingMu.Lock()
+		defer routingMu.Unlock()
+		if !corePtr.IsRunning() {
+			return nil
+		}
+		db := database.GetDB()
+		routing, err := loadRouting(db)
+		if err != nil {
+			return err
+		}
+		rawConfig, err := s.buildConfig(db, routing, 1)
+		if err != nil {
+			return err
+		}
+		prepared, err := corePtr.PrepareRouting(*rawConfig)
+		if err != nil {
+			return err
+		}
+		if !prepared.Apply() {
+			// The core was stopped meanwhile. The one that follows may have been
+			// given the config from before the save.
+			return core.ErrRestartNeeded
+		}
+		return nil
+	}()
+	if errors.Is(err, core.ErrRestartNeeded) {
+		err = s.restartWithStored()
+	}
+	if err != nil {
+		logger.Error("reload the routing after an edit: ", err)
+	}
+}
+
+// errSavedMeanwhile refuses a save that was checked against something another
+// save has changed since.
+var errSavedMeanwhile = errors.New("something this change depends on was saved at the same moment: save it again")
+
+// confirmPlan makes sure, in the transaction of the save, that the plan was
+// made from what the save ends up with.
+func (s *ConfigService) confirmPlan(tx *gorm.DB, plan routingPlan) error {
+	after, err := loadRouting(tx)
+	if err != nil {
+		return err
+	}
+	if !after.equal(plan.after) {
+		return errSavedMeanwhile
+	}
+	if !plan.restart && plan.prepared == nil {
+		return nil
+	}
+	objects, err := s.loadObjects(tx)
+	if err != nil {
+		return err
+	}
+	if plan.prepared != nil && objects.dialled != plan.objects.dialled {
+		// A preferred_by rule holds the endpoint it names from the moment it
+		// starts, and this one started with the endpoint from before.
+		return errSavedMeanwhile
+	}
+	if objects != plan.objects {
+		_, err = s.checkStart(tx, plan)
+	}
+	return err
+}
+
+// storedRouting is what the routing objects hold: the base config and the
+// lists that go into it.
+type storedRouting struct {
+	base  string
+	lists *routingLists
+}
+
+func loadRouting(db *gorm.DB) (*storedRouting, error) {
+	base, stored, err := storedConfigRow(db)
+	if err != nil {
+		return nil, err
+	}
+	routing := &storedRouting{base: base}
+	if stored {
+		routing.lists, err = loadRoutingLists(db)
+	} else {
+		// With no config stored yet the default one stands in, and it names
+		// the default DNS servers: the default rows go with it, whatever the
+		// tables hold. Storing the default config puts the same rows in them.
+		routing.lists, err = defaultRoutingLists()
+	}
+	return routing, err
+}
+
+func (r *storedRouting) equal(other *storedRouting) bool {
+	same := func(a, b []json.RawMessage) bool {
+		return slices.EqualFunc(a, b, func(a, b json.RawMessage) bool { return bytes.Equal(a, b) })
+	}
+	return r.base == other.base && same(r.lists.dnsServers, other.lists.dnsServers) &&
+		same(r.lists.dnsRules, other.lists.dnsRules) && same(r.lists.routeRules, other.lists.routeRules)
+}
+
+// savedObjects is what a config is made of besides the routing, in a form that
+// can be compared. The users of the inbounds are not in it.
+type savedObjects struct {
+	dialled string // outbounds and endpoints
+	served  string // inbounds and services
+}
+
+func (s *ConfigService) loadObjects(db *gorm.DB) (savedObjects, error) {
+	outbounds, err := s.OutboundService.GetAllConfig(db)
+	if err != nil {
+		return savedObjects{}, err
+	}
+	endpoints, err := s.EndpointService.GetAllConfig(db)
+	if err != nil {
+		return savedObjects{}, err
+	}
+	services, err := s.ServicesService.GetAllConfig(db)
+	if err != nil {
+		return savedObjects{}, err
+	}
+	var inbounds []model.Inbound
+	if err = db.Preload("Tls").Where("enable = ?", true).Find(&inbounds).Error; err != nil {
+		return savedObjects{}, err
+	}
+	dialled, err := json.Marshal([][]json.RawMessage{outbounds, endpoints})
+	if err != nil {
+		return savedObjects{}, err
+	}
+	served, err := json.Marshal(map[string]any{"inbounds": inbounds, "services": services})
+	return savedObjects{dialled: string(dialled), served: string(served)}, err
+}
+
 // routingOnlyChange tells whether two base configs differ in nothing but the
-// parts a routing reload replaces. Each is compared as GetConfig hands it to
-// the core: a remote rule-set that names no HTTP client makes it declare one,
-// and the HTTP clients are not among those parts.
+// parts a routing reload replaces.
 func routingOnlyChange(before string, after string) bool {
 	a, errA := nonRoutingPart(before)
 	b, errB := nonRoutingPart(after)
@@ -699,25 +1005,17 @@ func routingOnlyChange(before string, after string) bool {
 }
 
 func nonRoutingPart(base string) (string, error) {
-	var config SingBoxConfig
-	if err := json.Unmarshal([]byte(base), &config); err != nil {
-		return "", err
-	}
-	if err := ensureDefaultHTTPClient(&config); err != nil {
-		return "", err
-	}
-	raw, err := json.Marshal(config)
-	if err != nil {
-		return "", err
-	}
 	var generic map[string]any
-	if err = json.Unmarshal(raw, &generic); err != nil {
+	if err := json.Unmarshal([]byte(base), &generic); err != nil {
 		return "", err
 	}
 	delete(generic, "dns")
 	if route, ok := generic["route"].(map[string]any); ok {
 		delete(route, "rules")
 		delete(route, "rule_set")
+		if len(route) == 0 {
+			delete(generic, "route")
+		}
 	}
 	// A map is written with its keys in order, at every depth.
 	canonical, err := json.Marshal(generic)
@@ -729,8 +1027,9 @@ func nonRoutingPart(base string) (string, error) {
 // alone, the core would go on with a change the operator was just told is not
 // saved, and the next update read from the database would silently undo it.
 // Users can be swapped in place, the way the deplete job does it; every other
-// kind has no in-place undo and needs the core started again. The config
-// object is absent: its restart only happens once the commit went through.
+// kind has no in-place undo and needs the core started again. The routing
+// objects and the config are absent: the core only hears of those once the
+// commit went through.
 func (s *ConfigService) revertCore(obj string, inboundIds []uint) {
 	if !corePtr.IsRunning() {
 		return
@@ -743,34 +1042,10 @@ func (s *ConfigService) revertCore(obj string, inboundIds []uint) {
 		}
 	case "tls", "inbounds", "outbounds", "services", "endpoints":
 		err = s.RestartCore()
-	case "rules", "dnsrules", "dnsservers", "config":
-		// The routing the core was given goes back to what is stored.
-		if err = s.reloadRouting(database.GetDB()); err != nil {
-			err = s.RestartCore()
-		}
 	}
 	if err != nil {
 		logger.Error("failed to revert core after a failed commit: ", err)
 	}
-}
-
-func (s *ConfigService) CheckChanges(lu string) (bool, error) {
-	if lu == "" {
-		return true, nil
-	}
-	intLu, err := strconv.ParseInt(lu, 10, 64)
-	if err != nil {
-		return false, err
-	}
-	if LastUpdate == 0 {
-		// The first poll since this process started. Its page was loaded from
-		// an earlier process, whose data may since have been replaced -- by a
-		// restore, say, whose changes log says nothing newer than the page
-		// (#1374) -- so every page reloads once.
-		LastUpdate = time.Now().Unix()
-		return true, nil
-	}
-	return LastUpdate > intLu, nil
 }
 
 func (s *ConfigService) GetChanges(actor string, chngKey string, count string) []model.Changes {

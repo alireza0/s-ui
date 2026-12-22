@@ -38,7 +38,7 @@ func mustJSON(t *testing.T, v any) json.RawMessage {
 // builtConfig decodes the config GetConfig builds.
 func builtConfig(t *testing.T) map[string]map[string]json.RawMessage {
 	t.Helper()
-	config, err := (&ConfigService{}).GetConfig("")
+	config, err := (&ConfigService{}).GetConfig()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -109,6 +109,13 @@ func TestRouteRuleActions(t *testing.T) {
 	}
 	if got := order(); got != "c,a,b" {
 		t.Fatalf("after sort got %s", got)
+	}
+	from := []uint{stored[0].Id, stored[1].Id, stored[2].Id}
+	if err := save("sort", map[string]any{"ids": []uint{from[1], from[0], from[2]}, "from": from}); err == nil {
+		t.Error("an order made from an old one undid the last")
+	}
+	if err := save("sort", map[string]any{"ids": ids, "from": ids}); err != nil {
+		t.Errorf("an order made from the current one: %v", err)
 	}
 	if err := save("sort", ids[:2]); err == nil {
 		t.Error("a sort that leaves a rule out was accepted")
@@ -240,6 +247,9 @@ func TestDnsServerSave(t *testing.T) {
 	if err := db.Create(&model.Outbound{Type: "direct", Tag: "out", Options: json.RawMessage(`{"domain_resolver":{"server":"public"}}`)}).Error; err != nil {
 		t.Fatal(err)
 	}
+	if err := db.Create(&model.Inbound{Type: "hysteria2", Tag: "hy", Options: json.RawMessage(`{"realm":{"stun_servers":["stun.example"],"stun_domain_resolver":"public"}}`)}).Error; err != nil {
+		t.Fatal(err)
+	}
 	setFullConfig(t, `{
 		"dns": {"final": "public", "rules": [{"domain": ["a.example"], "action": "route", "server": "public"}]},
 		"route": {"default_domain_resolver": "public", "rules": [{"action": "resolve", "server": "public"}]},
@@ -253,7 +263,7 @@ func TestDnsServerSave(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := "dns.final, route.default_domain_resolver, the base config, DNS rule #1, route rule #1, outbound [out]"
+	want := "dns.final, route.default_domain_resolver, the base config, DNS rule #1, route rule #1, outbound [out], inbound [hy]"
 	if got := strings.Join(refs, ", "); got != want {
 		t.Errorf("got %s\nwant %s", got, want)
 	}
@@ -476,8 +486,8 @@ func TestRoutingOnlyChange(t *testing.T) {
 		{`{"route":{"final":"x","rule_set":[]}}`, `{"route":{"final":"x","rule_set":[{"tag":"l","type":"local","path":"a"}]}}`, true},
 		{`{"route":{"final":"x"}}`, `{"route":{"final":"y"}}`, false},
 		{`{"log":{"level":"info"}}`, `{"log":{"level":"warn"}}`, false},
-		// the first remote rule-set without a client makes GetConfig declare one
-		{`{"route":{}}`, `{"route":{"rule_set":[{"tag":"r","type":"remote","url":"https://example.com/r.srs"}]}}`, false},
+		// the default HTTP client GetConfig declares for it belongs to the routing
+		{`{"route":{}}`, `{"route":{"rule_set":[{"tag":"r","type":"remote","url":"https://example.com/r.srs"}]}}`, true},
 		{`{"log":{"level":"info"},"dns":{}}`, `{"dns":{},"log":{"level":"info"}}`, true},
 	}
 	for _, tc := range cases {
@@ -528,20 +538,21 @@ func TestRoutingIsTakenBackWithTheSave(t *testing.T) {
 // core, so the save asks for a restart and is not refused.
 func TestBoundDnsServerAsksForARestart(t *testing.T) {
 	s := lifecycleService(t)
-	base := `{"log":{"level":"error"}}`
-	if err := s.SettingService.SetConfig(base); err != nil {
+	if err := s.SettingService.SetConfig(`{"log":{"level":"error"}}`); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.StartCore(); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = s.StopCore() })
-	db := database.GetDB()
-	if err := db.Create(&model.DnsServer{Type: "tailscale", Tag: "ts", Options: json.RawMessage(`{"endpoint":"ep"}`)}).Error; err != nil {
+	if err := database.GetDB().Create(&model.Endpoint{Type: "tailscale", Tag: "ep", Options: json.RawMessage(`{}`)}).Error; err != nil {
 		t.Fatal(err)
 	}
-	restart, err := s.applyRouting(db, base, true)
-	if !restart || err != nil {
-		t.Errorf("restart=%v err=%v", restart, err)
+	if err := database.GetDB().Create(&model.DnsServer{Type: "tailscale", Tag: "ts", Options: json.RawMessage(`{"endpoint":"ep"}`)}).Error; err != nil {
+		t.Fatal(err)
+	}
+	plan, err := s.planRouting("rules", "new", mustJSON(t, map[string]any{"rule": map[string]any{"domain": []string{"a.example"}, "action": "reject"}}), "")
+	if !plan.restart || err != nil {
+		t.Errorf("restart=%v err=%v", plan.restart, err)
 	}
 }

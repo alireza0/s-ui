@@ -123,7 +123,7 @@ func TestInboundWhoseClientsHaveNoCredentialsIsLeftOut(t *testing.T) {
 		t.Fatalf("the only initial user has no credentials, expected errNoCredentials, got %s, %v", out, err)
 	}
 
-	configs, err := s.GetAllConfig(db)
+	configs, err := s.GetAllConfig(db, 0)
 	if err != nil {
 		t.Fatalf("GetAllConfig: %v", err)
 	}

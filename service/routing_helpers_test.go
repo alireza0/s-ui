@@ -17,7 +17,7 @@ func newInstallConfig(t *testing.T) []byte {
 	if _, err := (&SettingService{}).GetAllSetting(); err != nil {
 		t.Fatal(err)
 	}
-	config, err := (&ConfigService{}).GetConfig("")
+	config, err := (&ConfigService{}).GetConfig()
 	if err != nil {
 		t.Fatal(err)
 	}

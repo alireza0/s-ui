@@ -69,7 +69,7 @@ func TestEditBulkKeepsDelayStartAndPeriodicReset(t *testing.T) {
 		t.Fatal(err)
 	}
 	const now = int64(1_000_000)
-	if _, err := s.ResetClients(db, now); err != nil {
+	if _, _, err := s.ResetClients(db, now); err != nil {
 		t.Fatalf("ResetClients: %v", err)
 	}
 	if got, want := reload(t, db, delayed.Id).Expiry, now+30*86400; got != want {

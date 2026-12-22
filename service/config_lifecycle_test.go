@@ -1,7 +1,6 @@
 package service
 
 import (
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -279,17 +278,16 @@ func TestStopCoreEndsAnInFlightStart(t *testing.T) {
 	}
 }
 
-// A config save does not queue behind a sequence in flight. But a start in
-// flight was given an older config, and the server it is stuck on may be the
-// one the save just removed, so the save cancels it and leaves the watchdog to
-// start the core with the stored config.
+// A start in flight was given an older config than the one a save has just
+// stored, and the server it is stuck on may be the one the save removed. The
+// restart cancels it and starts the core with the stored config.
 func TestConfigSaveEndsAnInFlightStart(t *testing.T) {
 	s := lifecycleService(t)
 	started := hangingStart(t)
 
-	mustFinish(t, "restartCoreWithConfig", func() {
-		if err := s.restartCoreWithConfig(json.RawMessage(`{}`)); err != nil {
-			t.Errorf("restartCoreWithConfig while busy: %v", err)
+	mustFinish(t, "restartWithStored", func() {
+		if err := s.restartWithStored(); err != nil {
+			t.Errorf("restartWithStored while busy: %v", err)
 		}
 	})
 	select {
@@ -300,8 +298,9 @@ func TestConfigSaveEndsAnInFlightStart(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("the save left the start in flight waiting")
 	}
-	if corePtr.IsRunning() {
-		t.Error("the core runs the older config")
+	t.Cleanup(func() { _ = s.StopCore() })
+	if !corePtr.IsRunning() {
+		t.Error("the core was not started with the stored config")
 	}
 }
 

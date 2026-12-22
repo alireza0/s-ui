@@ -309,7 +309,9 @@ func (s *InboundService) UpdateOutJsons(tx *gorm.DB, inboundIds []uint, hostname
 	return nil
 }
 
-func (s *InboundService) GetAllConfig(db *gorm.DB) ([]json.RawMessage, error) {
+// GetAllConfig gives the inbounds the core runs, each with at most maxUsers of
+// its users, or with all of them when maxUsers is 0.
+func (s *InboundService) GetAllConfig(db *gorm.DB, maxUsers int) ([]json.RawMessage, error) {
 	var inboundsJson []json.RawMessage
 	var inbounds []*model.Inbound
 	err := db.Model(model.Inbound{}).Preload("Tls").Where("enable = ?", true).Find(&inbounds).Error
@@ -321,7 +323,7 @@ func (s *InboundService) GetAllConfig(db *gorm.DB) ([]json.RawMessage, error) {
 		if err != nil {
 			return nil, err
 		}
-		inboundJson, err = s.addUsers(db, inboundJson, inbound.Id, inbound.Type)
+		inboundJson, err = s.addSomeUsers(db, inboundJson, inbound.Id, inbound.Type, maxUsers)
 		if err == errNoCredentials {
 			logger.Warning("inbound ", inbound.Tag, " is left out: ", err)
 			continue
@@ -431,7 +433,7 @@ func ownCredentialsChanged(old *model.Inbound, edited *model.Inbound) bool {
 	return false
 }
 
-func (s *InboundService) fetchUsers(db *gorm.DB, inboundType string, condition string, args []any, inbound map[string]interface{}) ([]json.RawMessage, error) {
+func (s *InboundService) fetchUsers(db *gorm.DB, inboundType string, condition string, args []any, inbound map[string]interface{}, maxUsers int) ([]json.RawMessage, error) {
 	if inboundType == "shadowtls" {
 		version, _ := inbound["version"].(float64)
 		if int(version) < 3 {
@@ -454,11 +456,16 @@ func (s *InboundService) fetchUsers(db *gorm.DB, inboundType string, condition s
 	// cannot be scanned into a string, so a single row would break the list for
 	// all clients, and with it every user update of the inbound and the start
 	// of the core.
+	limit := -1 // none, to SQLite
+	if maxUsers > 0 {
+		limit = maxUsers
+	}
 	err := db.Raw(
 		fmt.Sprintf(`SELECT json_extract(CAST(clients.config AS TEXT), "$.%[1]s")
 		FROM clients WHERE enable = true AND %[2]s
-		AND json_type(CAST(clients.config AS TEXT), "$.%[1]s") = 'object'`,
-			configKey, condition), args...).Scan(&users).Error
+		AND json_type(CAST(clients.config AS TEXT), "$.%[1]s") = 'object'
+		LIMIT %[3]d`,
+			configKey, condition, limit), args...).Scan(&users).Error
 	if err != nil {
 		return nil, err
 	}
@@ -506,6 +513,10 @@ func (s *InboundService) fetchUsers(db *gorm.DB, inboundType string, condition s
 }
 
 func (s *InboundService) addUsers(db *gorm.DB, inboundJson []byte, inboundId uint, inboundType string) ([]byte, error) {
+	return s.addSomeUsers(db, inboundJson, inboundId, inboundType, 0)
+}
+
+func (s *InboundService) addSomeUsers(db *gorm.DB, inboundJson []byte, inboundId uint, inboundType string, maxUsers int) ([]byte, error) {
 	if !s.hasUser(inboundType) {
 		return inboundJson, nil
 	}
@@ -517,7 +528,7 @@ func (s *InboundService) addUsers(db *gorm.DB, inboundJson []byte, inboundId uin
 	}
 
 	condition := fmt.Sprintf("%d IN (SELECT json_each.value FROM json_each(CAST(clients.inbounds AS TEXT)))", inboundId)
-	inbound["users"], err = s.fetchUsers(db, inboundType, condition, nil, inbound)
+	inbound["users"], err = s.fetchUsers(db, inboundType, condition, nil, inbound, maxUsers)
 	if err != nil {
 		return nil, err
 	}
@@ -559,7 +570,7 @@ func (s *InboundService) initUsers(db *gorm.DB, inboundJson []byte, clientIds st
 	}
 
 	condition := "id IN (" + strings.Join(marks, ",") + ")"
-	inbound["users"], err = s.fetchUsers(db, inboundType, condition, ids, inbound)
+	inbound["users"], err = s.fetchUsers(db, inboundType, condition, ids, inbound, 0)
 	if err != nil {
 		return nil, err
 	}

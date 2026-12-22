@@ -76,7 +76,7 @@ func TestMoveRoutingIntoTables(t *testing.T) {
 	for _, server := range servers {
 		got[server.Tag] = server.Type
 	}
-	want := map[string]string{"local": "local", "public": "https", "dns-4": "tcp"}
+	want := map[string]string{"local": "local", "public": "https", "3": "tcp"}
 	if len(got) != len(want) {
 		t.Fatalf("servers: got %v, want %v (the second local is a duplicate)", got, want)
 	}
@@ -168,5 +168,25 @@ func TestMoveRoutingWithoutConfig(t *testing.T) {
 		if !db.Migrator().HasTable(table) {
 			t.Errorf("table %s was not created", table)
 		}
+	}
+}
+
+// The core has always called a server without a tag by its place in the list,
+// and other parts of the config may do so too.
+func TestMoveRoutingKeepsImplicitDnsTags(t *testing.T) {
+	db := openTestDB(t)
+	config := `{"dns":{"servers":[{"type":"local"},{"type":"udp","tag":"dns-1","server":"9.9.9.9"}],"final":"0"}}`
+	if err := db.Create(&model.Setting{Key: "config", Value: config}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := to1_7_0(db); err != nil {
+		t.Fatal(err)
+	}
+	var tags []string
+	if err := db.Model(&model.DnsServer{}).Order("id").Pluck("tag", &tags).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(tags) != 2 || tags[0] != "0" || tags[1] != "dns-1" {
+		t.Errorf("got tags %v", tags)
 	}
 }

@@ -81,7 +81,8 @@ func TestEditOfEndpointHeldByRouteRestartsCore(t *testing.T) {
 	if inCore(box, "exit") != any(exit) {
 		t.Fatal("the held endpoint was replaced in the running core")
 	}
-	deadline := time.Now().Add(10 * time.Second)
+	// A WireGuard stack takes seconds to start under the race detector
+	deadline := time.Now().Add(40 * time.Second)
 	for corePtr.GetInstance() == box || corePtr.GetInstance() == nil {
 		if time.Now().After(deadline) {
 			t.Fatal("the core was not restarted after the edit of the held endpoint")

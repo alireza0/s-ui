@@ -8,6 +8,7 @@ import (
 	"github.com/alireza0/s-ui/database/model"
 	"github.com/alireza0/s-ui/util/common"
 
+	"github.com/sagernet/sing-box/constant"
 	"gorm.io/gorm"
 )
 
@@ -94,6 +95,11 @@ func (s *ServicesService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 			if err != nil {
 				return err
 			}
+			if oldTag != srv.Tag || srv.Type != constant.TypeResolved {
+				if err = checkServiceReferences(tx, oldTag); err != nil {
+					return err
+				}
+			}
 		}
 
 		if corePtr.IsRunning() {
@@ -121,6 +127,9 @@ func (s *ServicesService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 		var tag string
 		err = json.Unmarshal(data, &tag)
 		if err != nil {
+			return err
+		}
+		if err = checkServiceReferences(tx, tag); err != nil {
 			return err
 		}
 		if corePtr.IsRunning() {

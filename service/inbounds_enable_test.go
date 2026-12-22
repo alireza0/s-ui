@@ -69,7 +69,7 @@ func TestDisabledInboundIsLeftOutOfConfig(t *testing.T) {
 	database.GetDB().Model(model.Inbound{}).Select("id").Where("tag = ?", "off").Scan(&id)
 	saveInbound(t, s, "edit", `{"id":`+itoa(id)+`,"type":"mixed","tag":"off","enable":false,"listen":"::","listen_port":1081}`)
 
-	configs, err := s.GetAllConfig(database.GetDB())
+	configs, err := s.GetAllConfig(database.GetDB(), 0)
 	if err != nil {
 		t.Fatal(err)
 	}

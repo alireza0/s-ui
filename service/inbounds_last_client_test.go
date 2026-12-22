@@ -163,7 +163,7 @@ func TestInboundWithoutEnabledClientRefusesEverybody(t *testing.T) {
 		t.Errorf("new inbound: a request without credentials got %d, want %d", got, http.StatusProxyAuthRequired)
 	}
 	// The config the core would be started with
-	configs, err := s.GetAllConfig(database.GetDB())
+	configs, err := s.GetAllConfig(database.GetDB(), 0)
 	if err != nil {
 		t.Fatal(err)
 	}

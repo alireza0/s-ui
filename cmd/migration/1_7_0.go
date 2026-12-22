@@ -156,9 +156,9 @@ func moveRules(tx *gorm.DB, table string, rules []json.RawMessage) error {
 }
 
 // moveDnsServers inserts the servers, skipping a tag the table already has: the
-// core never loaded a config with a tag twice. A server with no tag gets one,
-// since the core cannot add a server without one and the panel names servers
-// by it.
+// core never loaded a config with a tag twice. A server with no tag gets the
+// one the core gave it all along, its place in the list: other parts of the
+// config may name it by that.
 func moveDnsServers(tx *gorm.DB, servers []json.RawMessage) (int, error) {
 	moved := 0
 	for i, raw := range servers {
@@ -174,7 +174,7 @@ func moveDnsServers(tx *gorm.DB, servers []json.RawMessage) (int, error) {
 		delete(fields, "tag")
 		delete(fields, "id")
 		if tag == "" {
-			tag = "dns-" + strconv.Itoa(i+1)
+			tag = strconv.Itoa(i)
 		}
 		var count int64
 		if err := tx.Raw("SELECT COUNT(*) FROM dns_servers WHERE tag = ?", tag).Scan(&count).Error; err != nil {

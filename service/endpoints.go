@@ -61,29 +61,6 @@ func (o *EndpointService) GetAllConfig(db *gorm.DB) ([]json.RawMessage, error) {
 	return endpointsJson, nil
 }
 
-// heldByRoute reports whether the stored endpoint that an edit is about to
-// change is one the route holds as an object (see routeReferences). A running
-// core must not have such an endpoint swapped: whatever is registered under
-// the tag afterwards is a different object, while the route keeps asking the
-// one it resolved at start, which is closed by then. A closed endpoint prefers
-// no destination, so a preferred_by rule silently stops matching and its
-// traffic falls through to the rules below it. The edit is stored and the core
-// restarted instead, the same as when the route itself is changed.
-func (s *EndpointService) heldByRoute(tx *gorm.DB, data json.RawMessage) (bool, error) {
-	var endpoint model.Endpoint
-	err := endpoint.UnmarshalJSON(data)
-	if err != nil {
-		return false, err
-	}
-	var tag string
-	err = tx.Model(model.Endpoint{}).Select("tag").Where("id = ?", endpoint.Id).Find(&tag).Error
-	if err != nil || tag == "" {
-		return false, err
-	}
-	_, held, err := routeReferences(tx, tag)
-	return held, err
-}
-
 func (s *EndpointService) Save(tx *gorm.DB, act string, data json.RawMessage) error {
 	var err error
 
@@ -136,12 +113,13 @@ func (s *EndpointService) Save(tx *gorm.DB, act string, data json.RawMessage) er
 			}
 		}
 
-		held := false
+		held := false // see tagUse
 		if act == "edit" {
-			held, err = s.heldByRoute(tx, data)
+			_, use, err := useOfEdited(tx, model.Endpoint{}, data)
 			if err != nil {
 				return err
 			}
+			held = use.held
 		}
 
 		if corePtr.IsRunning() {

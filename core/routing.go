@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/dns"
+	"github.com/sagernet/sing-box/experimental/clashmode"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/route"
@@ -32,38 +34,41 @@ import (
 // Instead they are built as a set, a routing generation, and the rest of the
 // box never holds them directly: the inbounds, outbounds, endpoints and
 // services are given the proxies below, which pass every call on to the
-// generation in use. A change builds and starts a whole new generation beside
-// the running one, from the new config, and only once it is up does the box
-// switch to it. If the new one cannot be built, nothing changes and the error
-// goes back to the caller. Connections already routed keep going; the next
-// ones are routed by the new rules.
+// generation in use. A change prepares a whole new generation beside the
+// running one, from the new config, and once that is up it is applied: the box
+// switches to it in an instant. If it cannot be built or started, nothing
+// changes and the error goes back to the caller. Connections already routed
+// keep going; the next ones are routed by the new rules.
 //
-// The old generation is closed a little later, not at once: a connection
-// halfway through its rules may still be waiting on its DNS router.
+// The old generation is closed a little later, not at once: a connection may be
+// halfway through its rules, and a rule-set that is closed matches nothing. The
+// delay is on top of the time those rules can take.
 var retireDelay = 10 * time.Second
 
 // reloadTimeout bounds how long a new generation may take to start. A remote
-// rule-set it has to download has no timeout of its own, and the panel waits
-// on the reload with the database locked.
+// rule-set it has to download has no timeout of its own, and an operator is
+// waiting for the answer.
 var reloadTimeout = 30 * time.Second
 
 const (
 	partDNSTransport = "dns-transport"
 	partDNSRouter    = "dns-router"
 	partRouter       = "router"
+	partHTTP         = "rule-set http-client"
 	partReference    = "reference manager"
 )
 
-// routingStages lists the order the parts start in at each stage of a reload,
-// which is the order NewBox starts them in.
+// routingStages lists the order the parts start in while a generation is
+// prepared, which is the order a box starts them in. The reference manager is
+// left to Apply.
 var routingStages = []struct {
 	stage adapter.StartStage
 	parts []string
 }{
 	{adapter.StartStateInitialize, []string{partDNSTransport, partDNSRouter, partRouter}},
-	{adapter.StartStateStart, []string{partDNSTransport, partRouter, partDNSRouter}},
+	{adapter.StartStateStart, []string{partDNSTransport, partHTTP, partRouter, partDNSRouter}},
 	{adapter.StartStatePostStart, []string{partDNSTransport, partDNSRouter, partRouter}},
-	{adapter.StartStateStarted, []string{partDNSTransport, partDNSRouter, partRouter, partReference}},
+	{adapter.StartStateStarted, []string{partDNSTransport, partDNSRouter, partRouter}},
 }
 
 // routing is one generation. Each part has a scope of its own, so that the box
@@ -74,10 +79,19 @@ type routing struct {
 	cancel    context.CancelFunc
 	transport *dns.TransportManager
 	dnsRouter *dns.Router
+	http      *routingHTTP
 	router    *route.Router
 	reference *route.ReferenceManager
 	// see boundToBox
 	bound bool
+	// the clash modes its rules name, and the tags of its rule-sets
+	clashModes  []string
+	ruleSetTags map[string]bool
+	ruleSets    *ruleSetMemory
+	// see pinsDefaultDNS
+	pinsDefaultDNS bool
+	// how long its rules may hold up a connection, see rulesDuration
+	settle time.Duration
 	// A reload may come between the publishing of the box and the last stage of
 	// its start, which starts the reference manager of the generation in use.
 	referenceOnce sync.Once
@@ -90,6 +104,8 @@ func (r *routing) part(name string) adapter.Lifecycle {
 		return r.transport
 	case partDNSRouter:
 		return r.dnsRouter
+	case partHTTP:
+		return r.http
 	case partRouter:
 		return r.router
 	default:
@@ -106,6 +122,8 @@ func (r *routing) start(name string, stage adapter.StartStage) error {
 	return err
 }
 
+var errBoxClosing = E.New("sing-box is closing")
+
 // ErrRestartNeeded is what a reload answers when the new routing is sound but
 // something outside of it holds on to a part of the old one (see boundToBox).
 var ErrRestartNeeded = E.New("the routing can only be replaced by a restart")
@@ -113,12 +131,18 @@ var ErrRestartNeeded = E.New("the routing can only be replaced by a restart")
 // boundToBox tells whether something that outlives a routing generation ties
 // itself to a part of it. The DNS servers that take their settings from a VPN
 // endpoint or from the resolved service register there, once: a second one is
-// refused, or never hears the settings the first was given. A TUN inbound
-// keeps the rule-sets it takes its routes from. Neither can follow a reload.
+// refused, or never hears the settings the first was given. A FakeIP server
+// has handed out addresses that only its own store can lead back to a domain;
+// a second store gives the same addresses to other domains. A TUN inbound
+// keeps the rule-sets it takes its routes from. The network manager was told
+// at the start whether to watch for the WIFI. None can follow a reload.
 func boundToBox(options option.Options) bool {
+	if usesWIFI(options) {
+		return true
+	}
 	for _, server := range common.PtrValueOrDefault(options.DNS).Servers {
 		switch server.Type {
-		case C.DNSTypeTailscale, C.DNSTypeOpenVPN, C.DNSTypeOpenConnect, C.TypeResolved:
+		case C.DNSTypeTailscale, C.DNSTypeOpenVPN, C.DNSTypeOpenConnect, C.TypeResolved, C.DNSTypeFakeIP:
 			return true
 		}
 	}
@@ -134,11 +158,22 @@ func boundToBox(options option.Options) bool {
 // close closes the parts in the reverse of their start order.
 func (r *routing) close() error {
 	var errs []error
-	for _, name := range []string{partReference, partRouter, partDNSRouter, partDNSTransport} {
+	for _, name := range []string{partReference, partRouter, partHTTP, partDNSRouter, partDNSTransport} {
 		errs = append(errs, r.scopes[name].Close())
 	}
 	r.cancel()
 	return E.Errors(errs...)
+}
+
+// ruleSetsUseWIFI tells whether a rule-set has a WIFI rule in it, which only
+// shows once it is loaded.
+func (r *routing) ruleSetsUseWIFI() bool {
+	for tag := range r.ruleSetTags {
+		if ruleSet, found := r.router.RuleSet(tag); found && ruleSet.Metadata().ContainsWIFIRule {
+			return true
+		}
+	}
+	return false
 }
 
 // routingBuilder holds what a generation is built from, which is the same for
@@ -155,7 +190,9 @@ type routingBuilder struct {
 // build makes a generation from the options, up to the point where the router
 // has its rules. finish completes it, once the outbounds and endpoints it may
 // name exist. A reload calls one after the other.
-func (b *routingBuilder) build(options option.Options) (*routing, error) {
+//
+// remembered is what the generation in use knows of the rule-sets.
+func (b *routingBuilder) build(options option.Options, remembered *ruleSetMemory) (*routing, error) {
 	routeOptions := common.PtrValueOrDefault(options.Route)
 	dnsOptions := common.PtrValueOrDefault(options.DNS)
 
@@ -164,7 +201,14 @@ func (b *routingBuilder) build(options option.Options) (*routing, error) {
 	// own, in which they are the parts of this generation; everything else
 	// in it is the box's.
 	ctx, cancel := context.WithCancel(b.ctx)
-	ctx = service.ExtendContext(ctx)
+	ruleSetTags := make(map[string]bool)
+	for _, ruleSet := range routeOptions.RuleSet {
+		for _, tag := range ruleSet.Tag {
+			ruleSetTags[tag] = true
+		}
+	}
+	ruleSets := remembered.fork(ruleSetTags)
+	ctx = service.ContextWithRegistry(ctx, newRoutingRegistry(service.RegistryFromContext(b.ctx), ruleSets))
 	built := false
 	defer func() {
 		if !built {
@@ -184,6 +228,8 @@ func (b *routingBuilder) build(options option.Options) (*routing, error) {
 	ctx = service.ContextWith[adapter.DNSRouter](ctx, dnsRouter)
 	ctx = service.ContextWith[adapter.DNSRuleSetUpdateValidator](ctx, dnsRouter)
 	ctx = service.ContextWith[adapter.Router](ctx, router)
+	http := newRoutingHTTP(b.ctx, ctx, b.logFactory.NewLogger("httpclient"), options)
+	ctx = service.ContextWith[adapter.HTTPClientManager](ctx, http)
 	if err = router.Initialize(routeOptions.Rules, routeOptions.RuleSet); err != nil {
 		return nil, E.Cause(err, "initialize router")
 	}
@@ -204,15 +250,21 @@ func (b *routingBuilder) build(options option.Options) (*routing, error) {
 		}
 	}
 	gen := &routing{
-		cancel:    cancel,
-		transport: transport,
-		dnsRouter: dnsRouter,
-		router:    router,
-		reference: route.NewReferenceManager(ctx, b.logFactory.NewLogger("reference"), options),
-		bound:     boundToBox(options),
-		scopes:    make(map[string]*adapter.Scope),
+		cancel:         cancel,
+		transport:      transport,
+		dnsRouter:      dnsRouter,
+		http:           http,
+		router:         router,
+		reference:      route.NewReferenceManager(ctx, b.logFactory.NewLogger("reference"), options),
+		bound:          boundToBox(options),
+		clashModes:     clashmode.CalculateModeList(options),
+		ruleSetTags:    ruleSetTags,
+		ruleSets:       ruleSets,
+		pinsDefaultDNS: pinsDefaultDNS(options),
+		settle:         rulesDuration(options),
+		scopes:         make(map[string]*adapter.Scope),
 	}
-	for _, name := range []string{partDNSTransport, partDNSRouter, partRouter, partReference} {
+	for _, name := range []string{partDNSTransport, partDNSRouter, partHTTP, partRouter, partReference} {
 		gen.scopes[name] = adapter.NewScope(ctx, b.logFactory.Logger())
 	}
 	built = true
@@ -250,19 +302,33 @@ type routingHolder struct {
 	logger  log.ContextLogger
 	active  atomic.Pointer[routing]
 
-	access   sync.Mutex
-	closed   bool
-	retiring map[*routing]*time.Timer
+	access    sync.Mutex
+	closed    bool
+	retiring  map[*routing]*time.Timer
+	preparing map[*routing]bool
+	// clashModes are the modes the clash mode manager was made with, nil when
+	// the box has none.
+	hasClashMode bool
+	clashModes   []string
 }
 
 func (h *routingHolder) current() *routing {
 	return h.active.Load()
 }
 
+// pinsDefaultDNS tells what the outbounds of a box do about the domains they
+// dial. With no default resolver it depends on how many DNS servers there are
+// when an outbound is made: with one it is told to ask that one, whatever the
+// DNS rules say, and with more it goes by the rules.
+func pinsDefaultDNS(options option.Options) bool {
+	return common.PtrValueOrDefault(options.Route).DefaultDomainResolver == nil &&
+		len(common.PtrValueOrDefault(options.DNS).Servers) < 2
+}
+
 // parts makes the stand-ins the box starts and closes in place of the parts.
 func (h *routingHolder) parts() map[string]*routingPart {
 	parts := make(map[string]*routingPart)
-	for _, name := range []string{partDNSTransport, partDNSRouter, partRouter, partReference} {
+	for _, name := range []string{partDNSTransport, partDNSRouter, partHTTP, partRouter, partReference} {
 		parts[name] = &routingPart{holder: h, name: name}
 	}
 	return parts
@@ -287,6 +353,11 @@ func (h *routingHolder) closePart(name string) error {
 	h.access.Lock()
 	defer h.access.Unlock()
 	h.closed = true
+	// A generation still being prepared will not be used. It may be waiting on
+	// a remote host, and is closed by whoever prepares it.
+	for gen := range h.preparing {
+		gen.cancel()
+	}
 	// Whatever was waiting to be closed goes with the box.
 	for gen, timer := range h.retiring {
 		timer.Stop()
@@ -296,29 +367,49 @@ func (h *routingHolder) closePart(name string) error {
 	return h.current().scopes[name].Close()
 }
 
-// reload builds and starts a generation from options and puts it in place of
-// the one in use. On failure the one in use stays.
-func (h *routingHolder) reload(options option.Options) error {
-	h.access.Lock()
-	defer h.access.Unlock()
-	if h.closed {
-		return E.New("sing-box is closing")
-	}
-	gen, err := h.builder.build(options)
+// PreparedRouting is a generation that is up and waits to be used. It has to
+// be applied or discarded.
+type PreparedRouting struct {
+	holder *routingHolder
+	gen    *routing
+}
+
+// prepare builds and starts a generation from options, beside the one in use.
+// The box is not locked meanwhile: this may take as long as a download does.
+func (h *routingHolder) prepare(options option.Options) (*PreparedRouting, error) {
+	gen, err := h.builder.build(options, h.current().ruleSets)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if err = h.builder.finish(gen, options); err != nil {
 		_ = gen.close()
-		return err
+		return nil, err
 	}
 	if gen.bound || h.current().bound {
 		_ = gen.close()
-		return ErrRestartNeeded
+		return nil, ErrRestartNeeded
 	}
+	// These two need a restart as well: see pinsDefaultDNS, and the list of clash
+	// modes is given to its manager when that is made. But nothing keeps the
+	// generation from being tried out first: what does not start here does not
+	// start there.
+	restart := gen.pinsDefaultDNS != h.current().pinsDefaultDNS || h.hasClashMode && !slices.Equal(gen.clashModes, h.clashModes)
 	for _, tracker := range h.builder.trackers {
 		gen.router.AppendTracker(tracker)
 	}
+
+	h.access.Lock()
+	if h.closed {
+		h.access.Unlock()
+		_ = gen.close()
+		return nil, errBoxClosing
+	}
+	if h.preparing == nil {
+		h.preparing = make(map[*routing]bool)
+	}
+	h.preparing[gen] = true
+	h.access.Unlock()
+
 	expired := time.AfterFunc(reloadTimeout, gen.cancel)
 	for _, step := range routingStages {
 		for _, name := range step.parts {
@@ -337,17 +428,48 @@ func (h *routingHolder) reload(options option.Options) error {
 		}
 		err = timeout
 	}
-	if err != nil {
-		_ = gen.close()
-		return err
+	if err == nil && (restart || gen.ruleSetsUseWIFI()) {
+		err = ErrRestartNeeded // see boundToBox
 	}
-	old := h.active.Swap(gen)
-	// At once: it would go on judging the outbounds by the old rules.
+	prepared := &PreparedRouting{holder: h, gen: gen}
+	if err != nil {
+		prepared.Discard()
+		return nil, err
+	}
+	return prepared, nil
+}
+
+// Discard closes a generation that will not be used.
+func (p *PreparedRouting) Discard() {
+	p.holder.access.Lock()
+	delete(p.holder.preparing, p.gen)
+	p.holder.access.Unlock()
+	_ = p.gen.close()
+}
+
+// Apply puts the generation in place of the one in use. It fails only when the
+// box is closed, and then the generation is discarded.
+func (p *PreparedRouting) Apply() bool {
+	h := p.holder
+	h.access.Lock()
+	delete(h.preparing, p.gen)
+	if h.closed {
+		h.access.Unlock()
+		_ = p.gen.close()
+		return false
+	}
+	defer h.access.Unlock()
+	old := h.active.Swap(p.gen)
+	// The reference managers change over with the generations: they set how
+	// the outbounds treat idle connections, by the rules they were given.
 	_ = old.scopes[partReference].Close()
+	if err := p.gen.start(partReference, adapter.StartStateStarted); err != nil {
+		h.logger.Error("start reference manager: ", err)
+	}
 	if h.retiring == nil {
 		h.retiring = make(map[*routing]*time.Timer)
 	}
-	h.retiring[old] = time.AfterFunc(retireDelay, func() {
+	h.retiring[old] = time.AfterFunc(retireDelay+old.settle, func() {
 		h.access.Lock()
 		_, waiting := h.retiring[old]
 		delete(h.retiring, old)
@@ -359,7 +481,7 @@ func (h *routingHolder) reload(options option.Options) error {
 		}
 	})
 	h.logger.Info("routing reloaded")
-	return nil
+	return true
 }
 
 // The proxies the rest of the box holds instead of the parts themselves. Their
@@ -402,7 +524,10 @@ func (p *routerProxy) Rules() []adapter.Rule                      { return p.r()
 func (p *routerProxy) NeedFindProcess() bool                      { return p.r().NeedFindProcess() }
 func (p *routerProxy) NeedFindNeighbor() bool                     { return p.r().NeedFindNeighbor() }
 func (p *routerProxy) NeighborResolver() adapter.NeighborResolver { return p.r().NeighborResolver() }
-func (p *routerProxy) ResetNetwork()                              { p.r().ResetNetwork() }
+func (p *routerProxy) ResetNetwork() {
+	p.r().ResetNetwork()
+	p.holder.current().http.ResetNetwork()
+}
 
 // AppendTracker is kept for every generation to come, not only the current.
 func (p *routerProxy) AppendTracker(tracker adapter.ConnectionTracker) {

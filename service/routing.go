@@ -88,7 +88,7 @@ type ruleTable struct {
 	table string
 	// what the rules are called in messages
 	label string
-	// check wraps one rule into a config for sing-box to read
+	// puts one rule into a config, for sing-box to read
 	wrap func(rule json.RawMessage) string
 }
 
@@ -111,18 +111,38 @@ type ruleRow struct {
 	Name     string          `json:"name"`
 	Position int             `json:"-"`
 	Rule     json.RawMessage `json:"rule"`
+	// Stamp identifies the content of the row, for an edit or a deletion to send back.
+	Stamp string `json:"stamp" gorm:"-"`
 }
 
 // ruleInput is a rule as the panel sends it.
 type ruleInput struct {
-	Id   uint            `json:"id"`
-	Name string          `json:"name"`
-	Rule json.RawMessage `json:"rule"`
+	Id    uint            `json:"id"`
+	Name  string          `json:"name"`
+	Rule  json.RawMessage `json:"rule"`
+	Stamp string          `json:"stamp"`
+}
+
+// checkRowStamp refuses an edit or a deletion made from a page that shows an older content of
+// the row, or another row: a restored backup may use the id for something
+// else. An API client that sends no stamp is not checked.
+func checkRowStamp(label string, stamp string, current string) error {
+	if stamp == "" || stamp == current {
+		return nil
+	}
+	return common.NewErrorf("the %s was changed since this page loaded it: open it again and make the change there", label)
+}
+
+func (r ruleRow) stamp() string {
+	return ConfigStamp(r.Name + "\n" + string(r.Rule))
 }
 
 func (r ruleTable) list(db *gorm.DB) ([]ruleRow, error) {
 	rows := []ruleRow{}
 	err := db.Table(r.table).Order("position, id").Scan(&rows).Error
+	for i := range rows {
+		rows[i].Stamp = rows[i].stamp()
+	}
 	return rows, err
 }
 
@@ -194,8 +214,9 @@ func (r ruleTable) insert(tx *gorm.DB, inputs []ruleInput) error {
 //
 //	new      {name, rule}         appended at the end
 //	edit     {id, name, rule}
-//	del      id
-//	sort     [id, ...]            every id of the table, in the new order
+//	del      {id, stamp}          or just the id
+//	sort     {ids, from}          every id of the table, in the new order and in
+//	                              the one the page showed; or just the new one
 //	addbulk  [{name, rule}, ...]  appended at the end, in order
 //	replace  [{name, rule}, ...]  in place of the whole table
 func (r ruleTable) Save(tx *gorm.DB, act string, data json.RawMessage) error {
@@ -226,28 +247,49 @@ func (r ruleTable) Save(tx *gorm.DB, act string, data json.RawMessage) error {
 		if err != nil {
 			return err
 		}
-		res := tx.Table(r.table).Where("id = ?", in.Id).Updates(map[string]any{
-			"name": strings.TrimSpace(in.Name),
-			"rule": []byte(rule),
-		})
-		if res.Error != nil {
-			return res.Error
+		var stored []ruleRow
+		if err = tx.Table(r.table).Where("id = ?", in.Id).Scan(&stored).Error; err != nil {
+			return err
 		}
-		if res.RowsAffected == 0 {
+		if len(stored) == 0 {
 			return common.NewErrorf("%s %d does not exist any more: reload the page", r.label, in.Id)
 		}
-		return nil
+		if err = checkRowStamp(r.label, in.Stamp, stored[0].stamp()); err != nil {
+			return err
+		}
+		return tx.Table(r.table).Where("id = ?", in.Id).Updates(map[string]any{
+			"name": strings.TrimSpace(in.Name),
+			"rule": []byte(rule),
+		}).Error
 	case "del":
-		var id uint
-		if err := json.Unmarshal(data, &id); err != nil {
+		var in ruleInput
+		if json.Unmarshal(data, &in.Id) != nil {
+			if err := json.Unmarshal(data, &in); err != nil {
+				return err
+			}
+		}
+		var stored []ruleRow
+		if err := tx.Table(r.table).Where("id = ?", in.Id).Scan(&stored).Error; err != nil {
 			return err
 		}
-		return tx.Exec("DELETE FROM "+r.table+" WHERE id = ?", id).Error
+		if len(stored) == 0 {
+			return nil
+		}
+		if err := checkRowStamp(r.label, in.Stamp, stored[0].stamp()); err != nil {
+			return err
+		}
+		return tx.Exec("DELETE FROM "+r.table+" WHERE id = ?", in.Id).Error
 	case "sort":
-		var ids []uint
-		if err := json.Unmarshal(data, &ids); err != nil {
-			return err
+		var order struct {
+			Ids  []uint `json:"ids"`
+			From []uint `json:"from"`
 		}
+		if json.Unmarshal(data, &order.Ids) != nil {
+			if err := json.Unmarshal(data, &order); err != nil {
+				return err
+			}
+		}
+		ids := order.Ids
 		rows, err := r.list(tx)
 		if err != nil {
 			return err
@@ -259,10 +301,12 @@ func (r ruleTable) Save(tx *gorm.DB, act string, data json.RawMessage) error {
 		for _, row := range rows {
 			stored = append(stored, row.Id)
 		}
+		// Nor may an order made from an old one undo a move it does not know.
+		moved := order.From != nil && !slices.Equal(order.From, stored)
 		sorted := slices.Clone(ids)
 		slices.Sort(sorted)
 		slices.Sort(stored)
-		if !slices.Equal(sorted, stored) {
+		if moved || !slices.Equal(sorted, stored) {
 			return common.NewErrorf("the %ss were changed since this page loaded them: reload the page", r.label)
 		}
 		for i, id := range ids {
@@ -335,21 +379,24 @@ func (s *RouteRuleService) Import(tx *gorm.DB, data json.RawMessage) error {
 			}
 		}
 	}
-	tags := map[string]bool{}
+	known := map[string]bool{}
 	for _, rs := range ruleSets {
-		var tagged struct{ Tag string }
-		_ = json.Unmarshal(rs, &tagged)
-		tags[tagged.Tag] = true
+		tags, _ := ruleSetTags(rs)
+		for _, tag := range tags {
+			known[tag] = true
+		}
 	}
 	for _, rs := range in.RuleSet {
-		var tagged struct{ Tag string }
-		if err = json.Unmarshal(rs, &tagged); err != nil {
-			return common.NewErrorf("a rule-set must be an object: %v", err)
+		tags, err := ruleSetTags(rs)
+		if err != nil {
+			return err
 		}
-		if tags[tagged.Tag] {
+		if slices.ContainsFunc(tags, func(tag string) bool { return known[tag] }) {
 			continue
 		}
-		tags[tagged.Tag] = true
+		for _, tag := range tags {
+			known[tag] = true
+		}
 		ruleSets = append(ruleSets, rs)
 	}
 	if len(ruleSets) > 0 {
@@ -373,6 +420,24 @@ func (s *RouteRuleService) Import(tx *gorm.DB, data json.RawMessage) error {
 		return routeRuleTable.Save(tx, "replace", mustMarshal(in.Rules))
 	}
 	return routeRuleTable.insert(tx, in.Rules)
+}
+
+// ruleSetTags reads the tag of a rule-set, which sing-box takes as one name or
+// as a list: a rule-set of several stands for one per tag.
+func ruleSetTags(ruleSet json.RawMessage) ([]string, error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(ruleSet, &fields); err != nil || fields == nil {
+		return nil, common.NewError("a rule-set must be an object")
+	}
+	var tags []string
+	if json.Unmarshal(fields["tag"], &tags) == nil && len(tags) > 0 {
+		return tags, nil
+	}
+	var tag string
+	if json.Unmarshal(fields["tag"], &tag) != nil || tag == "" {
+		return nil, common.NewError("a rule-set needs a tag")
+	}
+	return []string{tag}, nil
 }
 
 func mustMarshal(v any) json.RawMessage {
@@ -416,9 +481,21 @@ func (s *DnsServerService) GetAll() ([]map[string]json.RawMessage, error) {
 		if err != nil {
 			return nil, err
 		}
+		stamp, err := dnsServerStamp(server)
+		if err != nil {
+			return nil, err
+		}
+		full["stamp"] = mustMarshal(stamp)
 		data = append(data, full)
 	}
 	return data, nil
+}
+
+// dnsServerStamp identifies the content of a DNS server, as ruleRow.Stamp does
+// that of a rule.
+func dnsServerStamp(server model.DnsServer) (string, error) {
+	config, err := server.MarshalJSON()
+	return ConfigStamp(string(config)), err
 }
 
 func (s *DnsServerService) GetAllConfig(db *gorm.DB) ([]json.RawMessage, error) {
@@ -440,8 +517,15 @@ func (s *DnsServerService) GetAllConfig(db *gorm.DB) ([]json.RawMessage, error) 
 func (s *DnsServerService) Save(tx *gorm.DB, act string, data json.RawMessage) error {
 	switch act {
 	case "new", "edit":
+		var in map[string]json.RawMessage
+		if err := json.Unmarshal(data, &in); err != nil {
+			return err
+		}
+		var stamp string
+		_ = json.Unmarshal(in["stamp"], &stamp)
+		delete(in, "stamp")
 		var server model.DnsServer
-		if err := server.UnmarshalJSON(data); err != nil {
+		if err := server.UnmarshalJSON(mustMarshal(in)); err != nil {
 			return err
 		}
 		if act == "new" {
@@ -467,12 +551,19 @@ func (s *DnsServerService) Save(tx *gorm.DB, act string, data json.RawMessage) e
 			return common.NewErrorf("tag [%s] is already used by another DNS server", server.Tag)
 		}
 		if act == "edit" {
-			var oldTag string
-			if err := tx.Model(model.DnsServer{}).Select("tag").Where("id = ?", server.Id).First(&oldTag).Error; err != nil {
+			var old model.DnsServer
+			if err := tx.Where("id = ?", server.Id).First(&old).Error; err != nil {
 				return err
 			}
-			if oldTag != server.Tag {
-				if err := checkDnsServerReferences(tx, oldTag); err != nil {
+			current, err := dnsServerStamp(old)
+			if err != nil {
+				return err
+			}
+			if err = checkRowStamp("DNS server", stamp, current); err != nil {
+				return err
+			}
+			if old.Tag != server.Tag {
+				if err := checkDnsServerReferences(tx, old.Tag); err != nil {
 					return err
 				}
 			}
@@ -532,7 +623,8 @@ func dnsServerReferences(tx *gorm.DB, tag string) ([]string, error) {
 		var rule struct {
 			Server string `json:"server"`
 		}
-		if json.Unmarshal(row.Rule, &rule) == nil && rule.Server == tag {
+		// preferred_by names a DNS server here, not an outbound
+		if json.Unmarshal(row.Rule, &rule) == nil && rule.Server == tag || rulePrefers(row.Rule, tag) {
 			refs = append(refs, describe(dnsRuleTable.label, i, row.Name))
 		}
 	}
@@ -551,18 +643,23 @@ func dnsServerReferences(tx *gorm.DB, tag string) ([]string, error) {
 	}
 
 	for _, kind := range []struct {
-		label string
-		model any
+		label   string
+		model   any
+		columns string
 	}{
-		{"outbound", &model.Outbound{}},
-		{"endpoint", &model.Endpoint{}},
-		{"DNS server", &model.DnsServer{}},
+		{"outbound", &model.Outbound{}, "tag, options"},
+		{"endpoint", &model.Endpoint{}, "tag, options"},
+		{"DNS server", &model.DnsServer{}, "tag, options"},
+		{"inbound", &model.Inbound{}, "tag, options"},
+		{"service", &model.Service{}, "tag, options"},
+		// the handshake of a Reality server, say
+		{"TLS", &model.Tls{}, "name AS tag, server AS options"},
 	} {
 		var objs []struct {
 			Tag     string
 			Options json.RawMessage
 		}
-		if err := tx.Model(kind.model).Select("tag, options").Scan(&objs).Error; err != nil {
+		if err := tx.Model(kind.model).Select(kind.columns).Scan(&objs).Error; err != nil {
 			return nil, err
 		}
 		for _, obj := range objs {
@@ -576,13 +673,14 @@ func dnsServerReferences(tx *gorm.DB, tag string) ([]string, error) {
 }
 
 // findResolver looks through a decoded object, at any depth, for a
-// domain_resolver that names tag. The default_domain_resolver of the route is
+// domain_resolver that names tag, or the stun_domain_resolver of a Hysteria2
+// realm. The default_domain_resolver of the route is
 // reported apart, under its own name.
 func findResolver(value any, tag string) bool {
 	switch v := value.(type) {
 	case map[string]any:
 		for key, child := range v {
-			if key == "domain_resolver" && resolverNames(child, tag) {
+			if (key == "domain_resolver" || key == "stun_domain_resolver") && resolverNames(child, tag) {
 				return true
 			}
 			if key == "default_domain_resolver" {
