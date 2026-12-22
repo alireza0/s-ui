@@ -334,6 +334,10 @@ func (s *ConfigService) RestartCore() error {
 // restartPending is set while a restartWithStored waits for its turn.
 var restartPending atomic.Bool
 
+// detached counts the restarts and reloads that outlive the save they follow,
+// so that a test can wait for them before the next one swaps the database.
+var detached sync.WaitGroup
+
 // restartWithStored restarts the core with the config a save has just stored.
 // It waits for a start or stop that is under way, so it is not for a caller
 // that somebody waits on.
@@ -536,7 +540,7 @@ func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initU
 		if restart || reload && corePtr.IsRunning() {
 			// Detached: a restart takes seconds and this is an HTTP handler.
 			// The recover is required -- a panic here is outside gin's reach.
-			go func() {
+			detached.Go(func() {
 				defer func() {
 					if r := recover(); r != nil {
 						logger.Error("panic while giving the core its new config: ", r)
@@ -547,7 +551,7 @@ func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initU
 				} else {
 					s.reloadWithStored()
 				}
-			}()
+			})
 			return
 		}
 		// Try to start core if it is not running

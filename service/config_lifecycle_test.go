@@ -23,8 +23,17 @@ func lifecycleService(t *testing.T) *ConfigService {
 	}
 	prev := corePtr
 	corePtr = core.NewCore()
-	t.Cleanup(func() { corePtr = prev })
-	return &ConfigService{}
+	s := &ConfigService{}
+	t.Cleanup(func() {
+		// A save may have left a restart behind. It reads the database the next
+		// test replaces, and could bring the core up after this one stopped it.
+		mustFinish(t, "what a save left behind", detached.Wait)
+		if corePtr.IsRunning() {
+			_ = s.StopCore()
+		}
+		corePtr = prev
+	})
+	return s
 }
 
 // Fails rather than hanging the suite, which is what a locking mistake does.
