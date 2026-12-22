@@ -76,7 +76,12 @@ type routing struct {
 	dnsRouter *dns.Router
 	router    *route.Router
 	reference *route.ReferenceManager
-	scopes    map[string]*adapter.Scope
+	// see boundToBox
+	bound bool
+	// A reload may come between the publishing of the box and the last stage of
+	// its start, which starts the reference manager of the generation in use.
+	referenceOnce sync.Once
+	scopes        map[string]*adapter.Scope
 }
 
 func (r *routing) part(name string) adapter.Lifecycle {
@@ -93,7 +98,37 @@ func (r *routing) part(name string) adapter.Lifecycle {
 }
 
 func (r *routing) start(name string, stage adapter.StartStage) error {
-	return r.scopes[name].Start(name, r.part(name), stage)
+	if name != partReference {
+		return r.scopes[name].Start(name, r.part(name), stage)
+	}
+	var err error
+	r.referenceOnce.Do(func() { err = r.scopes[name].Start(name, r.part(name), stage) })
+	return err
+}
+
+// ErrRestartNeeded is what a reload answers when the new routing is sound but
+// something outside of it holds on to a part of the old one (see boundToBox).
+var ErrRestartNeeded = E.New("the routing can only be replaced by a restart")
+
+// boundToBox tells whether something that outlives a routing generation ties
+// itself to a part of it. The DNS servers that take their settings from a VPN
+// endpoint or from the resolved service register there, once: a second one is
+// refused, or never hears the settings the first was given. A TUN inbound
+// keeps the rule-sets it takes its routes from. Neither can follow a reload.
+func boundToBox(options option.Options) bool {
+	for _, server := range common.PtrValueOrDefault(options.DNS).Servers {
+		switch server.Type {
+		case C.DNSTypeTailscale, C.DNSTypeOpenVPN, C.DNSTypeOpenConnect, C.TypeResolved:
+			return true
+		}
+	}
+	for _, inbound := range options.Inbounds {
+		if tun, isTun := inbound.Options.(*option.TunInboundOptions); isTun &&
+			len(tun.RouteAddressSet)+len(tun.RouteExcludeAddressSet) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // close closes the parts in the reverse of their start order.
@@ -142,9 +177,12 @@ func (b *routingBuilder) build(options option.Options) (*routing, error) {
 	if err != nil {
 		return nil, E.Cause(err, "initialize DNS router")
 	}
+	// The router is made while the context still leads to the DNS router proxy,
+	// and keeps that: a DNS stream it hijacks stays with it for as long as the
+	// client holds it, long after the DNS router of this generation is closed.
+	router := route.NewRouter(ctx, b.logFactory, routeOptions, dnsOptions)
 	ctx = service.ContextWith[adapter.DNSRouter](ctx, dnsRouter)
 	ctx = service.ContextWith[adapter.DNSRuleSetUpdateValidator](ctx, dnsRouter)
-	router := route.NewRouter(ctx, b.logFactory, routeOptions, dnsOptions)
 	ctx = service.ContextWith[adapter.Router](ctx, router)
 	if err = router.Initialize(routeOptions.Rules, routeOptions.RuleSet); err != nil {
 		return nil, E.Cause(err, "initialize router")
@@ -171,6 +209,7 @@ func (b *routingBuilder) build(options option.Options) (*routing, error) {
 		dnsRouter: dnsRouter,
 		router:    router,
 		reference: route.NewReferenceManager(ctx, b.logFactory.NewLogger("reference"), options),
+		bound:     boundToBox(options),
 		scopes:    make(map[string]*adapter.Scope),
 	}
 	for _, name := range []string{partDNSTransport, partDNSRouter, partRouter, partReference} {
@@ -273,6 +312,10 @@ func (h *routingHolder) reload(options option.Options) error {
 		_ = gen.close()
 		return err
 	}
+	if gen.bound || h.current().bound {
+		_ = gen.close()
+		return ErrRestartNeeded
+	}
 	for _, tracker := range h.builder.trackers {
 		gen.router.AppendTracker(tracker)
 	}
@@ -299,6 +342,8 @@ func (h *routingHolder) reload(options option.Options) error {
 		return err
 	}
 	old := h.active.Swap(gen)
+	// At once: it would go on judging the outbounds by the old rules.
+	_ = old.scopes[partReference].Close()
 	if h.retiring == nil {
 		h.retiring = make(map[*routing]*time.Timer)
 	}
@@ -377,14 +422,27 @@ func (p *dnsRouterProxy) d() *dns.Router { return p.holder.current().dnsRouter }
 func (p *dnsRouterProxy) Start(adapter.StartStage, *adapter.Scope) error { return nil }
 
 func (p *dnsRouterProxy) Exchange(ctx context.Context, message *mDNS.Msg, options adapter.DNSQueryOptions) (*mDNS.Msg, error) {
+	options, err := p.holder.queryOptions(options)
+	if err != nil {
+		return nil, err
+	}
 	return p.d().Exchange(ctx, message, options)
 }
 
 func (p *dnsRouterProxy) ExchangeAsync(ctx context.Context, message *mDNS.Msg, options adapter.DNSQueryOptions, callback func(response *mDNS.Msg, err error)) {
+	options, err := p.holder.queryOptions(options)
+	if err != nil {
+		callback(nil, err)
+		return
+	}
 	p.d().ExchangeAsync(ctx, message, options, callback)
 }
 
 func (p *dnsRouterProxy) Lookup(ctx context.Context, domain string, options adapter.DNSQueryOptions) ([]netip.Addr, error) {
+	options, err := p.holder.queryOptions(options)
+	if err != nil {
+		return nil, err
+	}
 	return p.d().Lookup(ctx, domain, options)
 }
 
@@ -410,13 +468,100 @@ func (p *dnsTransportProxy) t() *dns.TransportManager { return p.holder.current(
 func (p *dnsTransportProxy) Start(adapter.StartStage, *adapter.Scope) error { return nil }
 func (p *dnsTransportProxy) Transports() []adapter.DNSTransport             { return p.t().Transports() }
 func (p *dnsTransportProxy) Transport(tag string) (adapter.DNSTransport, bool) {
-	return p.t().Transport(tag)
+	if _, loaded := p.t().Transport(tag); !loaded {
+		return nil, false
+	}
+	return &transportRef{holder: p.holder, tag: tag}, true
 }
-func (p *dnsTransportProxy) Default() adapter.DNSTransport   { return p.t().Default() }
+func (p *dnsTransportProxy) Default() adapter.DNSTransport {
+	return &transportRef{holder: p.holder, isDefault: true}
+}
 func (p *dnsTransportProxy) FakeIP() adapter.FakeIPTransport { return p.t().FakeIP() }
 
 // Create adds to the generation in use only: DNS servers come from the config,
 // and a reload builds them anew from it.
 func (p *dnsTransportProxy) Create(ctx context.Context, logger log.ContextLogger, tag string, transportType string, options any) error {
 	return p.t().Create(ctx, logger, tag, transportType, options)
+}
+
+// transportRef is what the box is given for a DNS transport. A dialer looks its
+// domain resolver up once, when it is made, and keeps what it gets for as long
+// as the outbound lives, so it gets the name of a transport and not one that
+// is closed with its generation.
+type transportRef struct {
+	holder    *routingHolder
+	tag       string
+	isDefault bool
+}
+
+var _ adapter.DNSTransport = (*transportRef)(nil)
+
+func (t *transportRef) resolve() (adapter.DNSTransport, error) {
+	manager := t.holder.current().transport
+	if t.isDefault {
+		return manager.Default(), nil
+	}
+	transport, loaded := manager.Transport(t.tag)
+	if !loaded {
+		return nil, E.New("DNS server not found: ", t.tag)
+	}
+	return transport, nil
+}
+
+// queryOptions replaces a transportRef by the transport it stands for: the DNS
+// router looks at what a transport can do, which the reference does not tell.
+func (h *routingHolder) queryOptions(options adapter.DNSQueryOptions) (adapter.DNSQueryOptions, error) {
+	ref, isRef := options.Transport.(*transportRef)
+	if !isRef {
+		return options, nil
+	}
+	transport, err := ref.resolve()
+	options.Transport = transport
+	return options, err
+}
+
+func (t *transportRef) Start(adapter.StartStage, *adapter.Scope) error { return nil }
+
+func (t *transportRef) Type() string {
+	if transport, err := t.resolve(); err == nil {
+		return transport.Type()
+	}
+	return ""
+}
+
+func (t *transportRef) Tag() string {
+	if transport, err := t.resolve(); err == nil {
+		return transport.Tag()
+	}
+	return t.tag
+}
+
+func (t *transportRef) Dependencies() []string {
+	if transport, err := t.resolve(); err == nil {
+		return transport.Dependencies()
+	}
+	return nil
+}
+
+func (t *transportRef) Reset() {
+	if transport, err := t.resolve(); err == nil {
+		transport.Reset()
+	}
+}
+
+func (t *transportRef) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg, error) {
+	transport, err := t.resolve()
+	if err != nil {
+		return nil, err
+	}
+	return transport.Exchange(ctx, message)
+}
+
+func (t *transportRef) ExchangeAsync(ctx context.Context, message *mDNS.Msg, callback func(response *mDNS.Msg, err error)) {
+	transport, err := t.resolve()
+	if err != nil {
+		callback(nil, err)
+		return
+	}
+	transport.ExchangeAsync(ctx, message, callback)
 }

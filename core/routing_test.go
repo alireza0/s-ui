@@ -2,6 +2,7 @@ package core
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -11,6 +12,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	mDNS "github.com/miekg/dns"
+	"github.com/sagernet/sing-box/option"
 )
 
 // routingConfig is a core with a mixed inbound on port, the given route rules
@@ -232,5 +236,131 @@ func TestReloadRoutingThenStop(t *testing.T) {
 	}
 	if err := c.ReloadRouting(routingConfig(port, `[]`, `{}`)); err == nil {
 		t.Error("a stopped core took a reload")
+	}
+}
+
+// localDNS answers every A query with 127.0.0.1 and returns its port.
+func localDNS(t *testing.T) int {
+	t.Helper()
+	conn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &mDNS.Server{PacketConn: conn, Handler: mDNS.HandlerFunc(func(w mDNS.ResponseWriter, r *mDNS.Msg) {
+		reply := new(mDNS.Msg)
+		reply.SetReply(r)
+		if r.Question[0].Qtype == mDNS.TypeA {
+			reply.Answer = append(reply.Answer, &mDNS.A{
+				Hdr: mDNS.RR_Header{Name: r.Question[0].Name, Rrtype: mDNS.TypeA, Class: mDNS.ClassINET, Ttl: 1},
+				A:   net.IPv4(127, 0, 0, 1),
+			})
+		}
+		_ = w.WriteMsg(reply)
+	})}
+	go func() { _ = server.ActivateAndServe() }()
+	t.Cleanup(func() { _ = server.Shutdown() })
+	return conn.LocalAddr().(*net.UDPAddr).Port
+}
+
+// What outlives a generation must not be left with the parts of it: an outbound
+// keeps the domain resolver it was made with, and a hijacked DNS stream the
+// router that took it. Both have to work on once that generation is closed.
+func TestReloadRoutingLeavesNothingBehind(t *testing.T) {
+	prev := retireDelay
+	retireDelay = 20 * time.Millisecond
+	t.Cleanup(func() { retireDelay = prev })
+
+	c := NewCore()
+	t.Cleanup(func() { _ = c.Stop() })
+	port, dnsPort := freePort(t), localDNS(t)
+	config := func(reject int) []byte {
+		return []byte(fmt.Sprintf(`{
+			"log": {"level": "error"},
+			"dns": {"servers": [{"type": "udp", "tag": "a", "server": "127.0.0.1", "server_port": %d}, {"type": "local", "tag": "l"}], "final": "a"},
+			"inbounds": [{"type": "mixed", "tag": "in", "listen": "127.0.0.1", "listen_port": %d}],
+			"outbounds": [{"type": "direct", "tag": "direct", "domain_resolver": "a"}],
+			"route": {"rules": [{"port": [53], "action": "hijack-dns"}, {"port": [%d], "action": "reject"}]}
+		}`, dnsPort, port, reject))
+	}
+	if err := c.Start(config(1)); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	_, echoPort, _ := net.SplitHostPort(tcpEchoServer(t))
+	stream, reader := tunnel(t, port, "203.0.113.53:53")
+	defer stream.Close()
+	_ = reader
+	asks := func(name string) {
+		t.Helper()
+		_ = stream.SetDeadline(time.Now().Add(5 * time.Second))
+		query := new(mDNS.Msg)
+		query.SetQuestion(name, mDNS.TypeA)
+		conn := &mDNS.Conn{Conn: stream}
+		if err := conn.WriteMsg(query); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		reply, err := conn.ReadMsg()
+		if err != nil || len(reply.Answer) != 1 {
+			t.Fatalf("%s: %v %v", name, reply, err)
+		}
+	}
+	dials := func(name string) {
+		t.Helper()
+		conn, reader := tunnel(t, port, net.JoinHostPort(name, echoPort))
+		defer conn.Close()
+		echoes(t, conn, reader, name)
+	}
+	asks("one.test.")
+	dials("one.site.test")
+
+	box := c.GetInstance()
+	for i := 2; i < 5; i++ {
+		old := box.routing.current()
+		if err := c.ReloadRouting(config(i)); err != nil {
+			t.Fatalf("reload: %v", err)
+		}
+		deadline := time.Now().Add(5 * time.Second)
+		for old.scopes[partDNSTransport].Context().Err() == nil {
+			if time.Now().After(deadline) {
+				t.Fatal("the replaced generation was never closed")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		asks(fmt.Sprintf("s%d.test.", i))
+		dials(fmt.Sprintf("d%d.site.test", i))
+	}
+}
+
+// A DNS server that registers with an endpoint cannot be built twice, and a TUN
+// inbound keeps its rule-sets: such a config is checked and left to a restart.
+func TestReloadRoutingAsksForARestart(t *testing.T) {
+	c := NewCore()
+	t.Cleanup(func() { _ = c.Stop() })
+	port := freePort(t)
+	if err := c.Start(routingConfig(port, `[]`, `{}`)); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	generation := c.GetInstance().routing.current()
+	bound := `{"servers": [{"type": "tailscale", "tag": "r", "endpoint": "ts"}]}`
+	if err := c.ReloadRouting(routingConfig(port, `[]`, bound)); !errors.Is(err, ErrRestartNeeded) {
+		t.Errorf("a bound DNS server: %v", err)
+	}
+	if err := c.ReloadRouting(routingConfig(port, `[{"outbound": "missing"}]`, bound)); err == nil || errors.Is(err, ErrRestartNeeded) {
+		t.Errorf("a config that cannot be built was left to a restart: %v", err)
+	}
+	if c.GetInstance().routing.current() != generation {
+		t.Error("the generation was replaced")
+	}
+	for config, want := range map[string]bool{
+		`{"inbounds": [{"type": "tun", "tag": "t", "address": "172.19.0.1/30"}]}`:                               false,
+		`{"inbounds": [{"type": "tun", "tag": "t", "address": "172.19.0.1/30", "route_address_set": ["geo"]}]}`: true,
+		`{"dns": {"servers": [{"type": "udp", "tag": "u", "server": "1.1.1.1"}]}}`:                              false,
+	} {
+		var options option.Options
+		if err := options.UnmarshalJSONContext(c.ctx, []byte(config)); err != nil {
+			t.Fatal(err)
+		}
+		if got := boundToBox(options); got != want {
+			t.Errorf("%s: got %v", config, got)
+		}
 	}
 }

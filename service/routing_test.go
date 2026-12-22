@@ -486,3 +486,62 @@ func TestRoutingOnlyChange(t *testing.T) {
 		}
 	}
 }
+
+// A save that fails after the core was given its routing takes that back: the
+// operator is told nothing was saved, and the core must not say otherwise.
+func TestRoutingIsTakenBackWithTheSave(t *testing.T) {
+	s := lifecycleService(t)
+	if err := s.SettingService.SetConfig(`{"log":{"level":"error"}}`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.StartCore(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.StopCore() })
+	box := corePtr.GetInstance()
+	db := database.GetDB()
+	rule := mustJSON(t, map[string]any{"rule": map[string]any{"domain": []string{"a.example"}, "action": "reject"}})
+
+	if err := db.Exec("CREATE TRIGGER no_changes BEFORE INSERT ON changes BEGIN SELECT RAISE(ABORT, 'no'); END").Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Save("rules", "new", rule, "", "admin", "localhost", ""); err == nil {
+		t.Fatal("the save did not fail")
+	}
+	if corePtr.GetInstance() != box || len(box.Router().Rules()) != 0 {
+		t.Fatalf("the core kept %d rule(s) of a save that failed", len(corePtr.GetInstance().Router().Rules()))
+	}
+
+	if err := db.Exec("DROP TRIGGER no_changes").Error; err != nil {
+		t.Fatal(err)
+	}
+	failCommits(t)
+	if _, err := s.Save("rules", "new", rule, "", "admin", "localhost", ""); err == nil {
+		t.Fatal("the commit did not fail")
+	}
+	if corePtr.GetInstance() != box || len(box.Router().Rules()) != 0 {
+		t.Fatal("the core kept a rule whose commit failed")
+	}
+}
+
+// A DNS server that belongs to an endpoint cannot be replaced in a running
+// core, so the save asks for a restart and is not refused.
+func TestBoundDnsServerAsksForARestart(t *testing.T) {
+	s := lifecycleService(t)
+	base := `{"log":{"level":"error"}}`
+	if err := s.SettingService.SetConfig(base); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.StartCore(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.StopCore() })
+	db := database.GetDB()
+	if err := db.Create(&model.DnsServer{Type: "tailscale", Tag: "ts", Options: json.RawMessage(`{"endpoint":"ep"}`)}).Error; err != nil {
+		t.Fatal(err)
+	}
+	restart, err := s.applyRouting(db, base, true)
+	if !restart || err != nil {
+		t.Errorf("restart=%v err=%v", restart, err)
+	}
+}

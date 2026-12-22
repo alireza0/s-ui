@@ -2,6 +2,7 @@ package service
 
 import (
 	"encoding/json"
+	"errors"
 	"strconv"
 	"sync"
 	"time"
@@ -453,6 +454,8 @@ func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initU
 	// A rollback does not reach the core, so when the save does not commit
 	// they have to be set back to the users that are stored.
 	var pushedUsers []uint
+	// Set once the running core routes by what this save stored.
+	var routingApplied bool
 	// The inbounds whose users this save changed, and the core instance that
 	// was there to receive them when the save began (nil if none was).
 	var inboundIds []uint
@@ -471,6 +474,9 @@ func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initU
 		if err != nil {
 			tx.Rollback()
 			s.InboundService.RestoreInboundsUsers(pushedUsers)
+			if routingApplied {
+				s.revertCore(obj, nil)
+			}
 			return
 		}
 		if cErr := tx.Commit().Error; cErr != nil {
@@ -565,7 +571,9 @@ func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initU
 			return nil, err
 		}
 		var restart bool
-		if restart, err = s.applyRouting(tx, base, true); restart {
+		restart, err = s.applyRouting(tx, base, true)
+		routingApplied = err == nil && !restart
+		if restart {
 			restartWith = json.RawMessage{}
 		}
 	case "config":
@@ -584,7 +592,9 @@ func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initU
 			return nil, err
 		}
 		var restart bool
-		if restart, err = s.applyRouting(tx, base, false); restart {
+		restart, err = s.applyRouting(tx, base, false)
+		routingApplied = err == nil && !restart
+		if restart {
 			configData := make(json.RawMessage, len(data))
 			copy(configData, data)
 			restartWith = configData
@@ -648,7 +658,11 @@ func (s *ConfigService) applyRouting(tx *gorm.DB, base string, tables bool) (res
 	if !routingOnlyChange(base, newBase) {
 		return true, nil
 	}
-	if err = s.reloadRouting(tx); err != nil && !corePtr.IsRunning() {
+	err = s.reloadRouting(tx)
+	if errors.Is(err, core.ErrRestartNeeded) {
+		return true, nil
+	}
+	if err != nil && !corePtr.IsRunning() {
 		// The core stopped meanwhile; the start after the commit loads it.
 		return false, nil
 	}
@@ -664,7 +678,11 @@ func (s *ConfigService) reloadRouting(db *gorm.DB) error {
 	if err != nil {
 		return err
 	}
-	if err = corePtr.ReloadRouting(*rawConfig); err != nil {
+	err = corePtr.ReloadRouting(*rawConfig)
+	if errors.Is(err, core.ErrRestartNeeded) {
+		return err
+	}
+	if err != nil {
 		return common.NewErrorf("the core cannot load this: %v", err)
 	}
 	return nil
