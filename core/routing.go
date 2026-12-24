@@ -575,9 +575,6 @@ func (p *dnsRouterProxy) ClearCache() { p.d().ClearCache() }
 func (p *dnsRouterProxy) LookupReverseMapping(ip netip.Addr) (string, bool) {
 	return p.d().LookupReverseMapping(ip)
 }
-func (p *dnsRouterProxy) LookupECHPublicName(domain string) string {
-	return p.d().LookupECHPublicName(domain)
-}
 func (p *dnsRouterProxy) ResetNetwork() { p.d().ResetNetwork() }
 
 func (p *dnsRouterProxy) ValidateRuleSetMetadataUpdate(tag string, metadata adapter.RuleSetMetadata) error {
