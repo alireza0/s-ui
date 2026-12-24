@@ -748,7 +748,7 @@ func (s *ConfigService) planRouting(obj string, act string, data json.RawMessage
 		return plan, nil
 	}
 	if err != nil {
-		return routingPlan{}, common.NewErrorf("the core cannot load this: %v", err)
+		return routingPlan{}, common.NewErrorf("the core cannot load this: %v", plan.after.lists.nameRules(err))
 	}
 	if !routingOnlyChange(plan.before.base, plan.after.base) {
 		// The rest needs a restart. The routing was only tried out, so that it
@@ -769,13 +769,13 @@ func (s *ConfigService) checkStart(db *gorm.DB, plan routingPlan) ([]byte, error
 	if err != nil {
 		return nil, err
 	}
-	return *rawConfig, checkStartable(*rawConfig, func() (*[]byte, error) { return s.buildConfig(db, plan.before, 1) })
+	return *rawConfig, checkStartable(*rawConfig, plan.after.lists, func() (*[]byte, error) { return s.buildConfig(db, plan.before, 1) })
 }
 
 // checkStartable refuses a config the core could not start with. What was wrong
 // before the save already is let through: a config with more than one fault has
-// to be mended one save at a time.
-func checkStartable(rawConfig []byte, before func() (*[]byte, error)) error {
+// to be mended one save at a time. lists are those rawConfig was built with.
+func checkStartable(rawConfig []byte, lists *routingLists, before func() (*[]byte, error)) error {
 	err := corePtr.CheckConfig(rawConfig)
 	if err == nil {
 		return nil
@@ -785,9 +785,9 @@ func checkStartable(rawConfig []byte, before func() (*[]byte, error)) error {
 		return bErr
 	}
 	if added := core.NewError(corePtr.CheckConfig(*rawBefore), err); added != nil {
-		return common.NewErrorf("the core cannot start with this: %v", added)
+		return common.NewErrorf("the core cannot start with this: %v", lists.nameRules(added))
 	}
-	logger.Warning("the stored config has a fault: ", err)
+	logger.Warning("the stored config has a fault: ", lists.nameRules(err))
 	return nil
 }
 
@@ -837,7 +837,7 @@ func (s *ConfigService) checkEdit(obj string, data json.RawMessage) error {
 	if err != nil {
 		return err
 	}
-	return checkStartable(after, func() (*[]byte, error) { return before, nil })
+	return checkStartable(after, routing.lists, func() (*[]byte, error) { return before, nil })
 }
 
 // replaceTagged puts item in the place of the one with the tag in a list of the

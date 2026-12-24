@@ -101,9 +101,12 @@ func routeReferences(tx *gorm.DB, tag string) (use tagUse, err error) {
 			routes = rule.Outbound == tag
 		}
 		prefers := rulePrefers(row.Rule, tag)
+		// A rule that is off counts too: it could not be turned on again with
+		// what it names gone. But the core has no part of it.
 		if routes || prefers {
 			use.refs = append(use.refs, describe(routeRuleTable.label, i, row.Name))
 		}
+		prefers = prefers && row.Enable
 		use.routing = use.routing || prefers
 		use.held = use.held || prefers
 	}

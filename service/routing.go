@@ -2,8 +2,11 @@ package service
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/alireza0/s-ui/database"
@@ -109,6 +112,7 @@ var (
 type ruleRow struct {
 	Id       uint            `json:"id"`
 	Name     string          `json:"name"`
+	Enable   bool            `json:"enable"`
 	Position int             `json:"-"`
 	Rule     json.RawMessage `json:"rule"`
 	// Stamp identifies the content of the row, for an edit or a deletion to send back.
@@ -121,6 +125,9 @@ type ruleInput struct {
 	Name  string          `json:"name"`
 	Rule  json.RawMessage `json:"rule"`
 	Stamp string          `json:"stamp"`
+	// Enable is optional: without it a new rule is on, and an edited one stays
+	// as it is.
+	Enable *bool `json:"enable"`
 }
 
 // checkRowStamp refuses an edit or a deletion made from a page that shows an older content of
@@ -134,7 +141,7 @@ func checkRowStamp(label string, stamp string, current string) error {
 }
 
 func (r ruleRow) stamp() string {
-	return ConfigStamp(r.Name + "\n" + string(r.Rule))
+	return ConfigStamp(fmt.Sprintf("%s\n%t\n%s", r.Name, r.Enable, r.Rule))
 }
 
 func (r ruleTable) list(db *gorm.DB) ([]ruleRow, error) {
@@ -146,21 +153,24 @@ func (r ruleTable) list(db *gorm.DB) ([]ruleRow, error) {
 	return rows, err
 }
 
-// rules gives the rules in order, as sing-box reads them.
-func (r ruleTable) rules(db *gorm.DB) ([]json.RawMessage, error) {
+// rules gives the rules that are on in order, as sing-box reads them, and what
+// each is called in messages.
+func (r ruleTable) rules(db *gorm.DB) (rules []json.RawMessage, names []string, err error) {
 	rows, err := r.list(db)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	rules := make([]json.RawMessage, 0, len(rows))
-	for _, row := range rows {
-		rules = append(rules, row.Rule)
+	for i, row := range rows {
+		if row.Enable {
+			rules = append(rules, row.Rule)
+			names = append(names, describe(r.label, i, row.Name))
+		}
 	}
-	return rules, nil
+	return rules, names, nil
 }
 
-// describe names a rule for a message: its place in the list, which is what
-// sing-box reports, and its name when it has one.
+// describe names a rule for a message: its place in the list, which is what the
+// panel shows, and its name when it has one. Rules that are off count.
 func describe(label string, index int, name string) string {
 	desc := fmt.Sprintf("%s #%d", label, index+1)
 	if name != "" {
@@ -170,8 +180,10 @@ func describe(label string, index int, name string) string {
 }
 
 // checkRule makes sure sing-box can read the rule, so that a typo is refused
-// at the save and does not keep the core from starting.
-func (r ruleTable) checkRule(rule json.RawMessage) (json.RawMessage, error) {
+// at the save and does not keep the core from starting. A rule that is off never
+// gets to the core, and is only checked once it is turned on: turning it off is
+// a way out for one that sing-box does not take any more.
+func (r ruleTable) checkRule(rule json.RawMessage, enable bool) (json.RawMessage, error) {
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(rule, &fields); err != nil || fields == nil {
 		return nil, common.NewErrorf("a %s must be an object", r.label)
@@ -180,7 +192,7 @@ func (r ruleTable) checkRule(rule json.RawMessage) (json.RawMessage, error) {
 	if err != nil {
 		return nil, err
 	}
-	if corePtr != nil {
+	if enable && corePtr != nil {
 		if err := corePtr.CheckOptions([]byte(r.wrap(compact))); err != nil {
 			return nil, common.NewErrorf("invalid %s: %v", r.label, err)
 		}
@@ -198,11 +210,12 @@ func (r ruleTable) insert(tx *gorm.DB, inputs []ruleInput) error {
 		next = *last.Max + 1
 	}
 	for i, in := range inputs {
-		rule, err := r.checkRule(in.Rule)
+		enable := in.Enable == nil || *in.Enable
+		rule, err := r.checkRule(in.Rule, enable)
 		if err != nil {
 			return err
 		}
-		row := map[string]any{"name": strings.TrimSpace(in.Name), "position": next + i, "rule": []byte(rule)}
+		row := map[string]any{"name": strings.TrimSpace(in.Name), "enable": enable, "position": next + i, "rule": []byte(rule)}
 		if err := tx.Table(r.table).Create(row).Error; err != nil {
 			return err
 		}
@@ -219,6 +232,8 @@ func (r ruleTable) insert(tx *gorm.DB, inputs []ruleInput) error {
 //	                              the one the page showed; or just the new one
 //	addbulk  [{name, rule}, ...]  appended at the end, in order
 //	replace  [{name, rule}, ...]  in place of the whole table
+//
+// A rule may come with enable, see ruleInput.
 func (r ruleTable) Save(tx *gorm.DB, act string, data json.RawMessage) error {
 	switch act {
 	case "new":
@@ -243,23 +258,28 @@ func (r ruleTable) Save(tx *gorm.DB, act string, data json.RawMessage) error {
 		if err := json.Unmarshal(data, &in); err != nil {
 			return err
 		}
-		rule, err := r.checkRule(in.Rule)
-		if err != nil {
-			return err
-		}
 		var stored []ruleRow
-		if err = tx.Table(r.table).Where("id = ?", in.Id).Scan(&stored).Error; err != nil {
+		if err := tx.Table(r.table).Where("id = ?", in.Id).Scan(&stored).Error; err != nil {
 			return err
 		}
 		if len(stored) == 0 {
 			return common.NewErrorf("%s %d does not exist any more: reload the page", r.label, in.Id)
 		}
-		if err = checkRowStamp(r.label, in.Stamp, stored[0].stamp()); err != nil {
+		if err := checkRowStamp(r.label, in.Stamp, stored[0].stamp()); err != nil {
+			return err
+		}
+		enable := stored[0].Enable
+		if in.Enable != nil {
+			enable = *in.Enable
+		}
+		rule, err := r.checkRule(in.Rule, enable)
+		if err != nil {
 			return err
 		}
 		return tx.Table(r.table).Where("id = ?", in.Id).Updates(map[string]any{
-			"name": strings.TrimSpace(in.Name),
-			"rule": []byte(rule),
+			"name":   strings.TrimSpace(in.Name),
+			"enable": enable,
+			"rule":   []byte(rule),
 		}).Error
 	case "del":
 		var in ruleInput
@@ -718,6 +738,34 @@ type routingLists struct {
 	dnsServers []json.RawMessage
 	dnsRules   []json.RawMessage
 	routeRules []json.RawMessage
+	// what the rules are called in messages, see nameRules
+	dnsRuleNames   []string
+	routeRuleNames []string
+}
+
+// ruleIndex is how the core names a rule in an error. A sub rule is one inside a
+// logical rule, which it names as well.
+var ruleIndex = regexp.MustCompile(`(?i)\b(?:(dns|route|sub) )?rule\[(\d+)\]`)
+
+// nameRules puts what the panel calls a rule in place of the index an error of
+// the core has for it. The core counts from zero, and does not know of the
+// rules that are off.
+func (l *routingLists) nameRules(err error) error {
+	text := ruleIndex.ReplaceAllStringFunc(err.Error(), func(found string) string {
+		parts := ruleIndex.FindStringSubmatch(found)
+		names := l.routeRuleNames
+		switch strings.ToLower(parts[1]) {
+		case "sub":
+			return found
+		case "dns":
+			names = l.dnsRuleNames
+		}
+		if i, err := strconv.Atoi(parts[2]); err == nil && i < len(names) {
+			return names[i]
+		}
+		return found
+	})
+	return errors.New(text)
 }
 
 func loadRoutingLists(db *gorm.DB) (*routingLists, error) {
@@ -726,10 +774,10 @@ func loadRoutingLists(db *gorm.DB) (*routingLists, error) {
 	if lists.dnsServers, err = (&DnsServerService{}).GetAllConfig(db); err != nil {
 		return nil, err
 	}
-	if lists.dnsRules, err = dnsRuleTable.rules(db); err != nil {
+	if lists.dnsRules, lists.dnsRuleNames, err = dnsRuleTable.rules(db); err != nil {
 		return nil, err
 	}
-	if lists.routeRules, err = routeRuleTable.rules(db); err != nil {
+	if lists.routeRules, lists.routeRuleNames, err = routeRuleTable.rules(db); err != nil {
 		return nil, err
 	}
 	return &lists, nil
@@ -746,8 +794,9 @@ func defaultRoutingLists() (*routingLists, error) {
 		}
 		lists.dnsServers = append(lists.dnsServers, config)
 	}
-	for _, rule := range defaultRouteRules {
+	for i, rule := range defaultRouteRules {
 		lists.routeRules = append(lists.routeRules, rule.Rule)
+		lists.routeRuleNames = append(lists.routeRuleNames, describe(routeRuleTable.label, i, rule.Name))
 	}
 	return &lists, nil
 }

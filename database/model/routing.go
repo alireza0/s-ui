@@ -6,9 +6,12 @@ import "encoding/json"
 // the first that matches decides, so Position is what the generated config
 // lists them by. Name is the panel's own label and never reaches the core:
 // sing-box has no field for it and refuses a rule with a key it does not know.
+// Enable is the panel's own as well: a rule that is off keeps its place in the
+// list and is left out of the generated config.
 type RouteRule struct {
 	Id       uint            `json:"id" form:"id" gorm:"primaryKey;autoIncrement"`
 	Name     string          `json:"name" form:"name"`
+	Enable   bool            `json:"enable" form:"enable" gorm:"not null;default:true"`
 	Position int             `json:"-" form:"-" gorm:"index;not null;default:0"`
 	Rule     json.RawMessage `json:"rule" form:"rule"`
 }
@@ -17,6 +20,7 @@ type RouteRule struct {
 type DnsRule struct {
 	Id       uint            `json:"id" form:"id" gorm:"primaryKey;autoIncrement"`
 	Name     string          `json:"name" form:"name"`
+	Enable   bool            `json:"enable" form:"enable" gorm:"not null;default:true"`
 	Position int             `json:"-" form:"-" gorm:"index;not null;default:0"`
 	Rule     json.RawMessage `json:"rule" form:"rule"`
 }
