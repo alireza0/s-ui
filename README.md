@@ -46,7 +46,9 @@
 
 ## Documentation
 
-Full documentation lives in the [Wiki](https://github.com/alireza0/s-ui/wiki):
+Guides for installation, inbounds, routing, subscription and security: **[docs.alireza0.dev](https://docs.alireza0.dev/docs/s-ui/)** | [فارسی](https://docs.alireza0.dev/fa/docs/s-ui/)
+
+Detailed reference lives in the [Wiki](https://github.com/alireza0/s-ui/wiki):
 
 | Page | Contents |
 |------|----------|
