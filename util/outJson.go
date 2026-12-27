@@ -290,6 +290,7 @@ func hysteria2RealmOut(out *map[string]interface{}, inbound map[string]interface
 	delete(*out, "server_port")
 	delete(*out, "server_ports")
 	delete(*out, "hop_interval")
+	delete(*out, "hop_interval_max")
 }
 
 func tuicOut(out *map[string]interface{}, inbound map[string]interface{}) {
