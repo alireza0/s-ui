@@ -18,7 +18,8 @@ import (
 // An uploaded database is written by whoever made the file, not by the
 // operator who restores it, and the restart that follows an import starts the
 // core on it without anyone having looked at it. sing-box options that start a
-// program or write files on the host must therefore not come from the file:
+// program, write files on the host or publish its directories must therefore not
+// come from the file:
 // they are removed from the imported rows, and the operator can put them back
 // by hand after the restore. Options the operator saves later are untouched.
 var (
@@ -144,7 +145,7 @@ func stripImportedHostOptions(tx *gorm.DB) ([]string, error) {
 	}
 	for _, inbound := range inbounds {
 		if err := clean(&model.Inbound{}, inbound.Id, "options", inbound.Options, "inbound "+inbound.Tag, func(options map[string]interface{}) []string {
-			return dropKeys(options, tlsHostOptions, true)
+			return append(dropKeys(options, tlsHostOptions, true), dropFileMasquerade(options)...)
 		}); err != nil {
 			return nil, err
 		}
@@ -181,6 +182,37 @@ func stripImportedHostOptions(tx *gorm.DB) ([]string, error) {
 		}
 	}
 	return removed, nil
+}
+
+// dropFileMasquerade removes a Hysteria2 masquerade that serves a directory of
+// the host, which anyone who reaches the port can read without a password. The
+// other kinds, a proxy and a fixed answer, stay.
+func dropFileMasquerade(options map[string]interface{}) []string {
+	var removed []string
+	for key, value := range options {
+		if strings.EqualFold(key, "masquerade") && servesFiles(value) {
+			delete(options, key)
+			removed = append(removed, key)
+		}
+	}
+	return removed
+}
+
+// servesFiles reports whether a masquerade is of type file, written as an
+// object or as a file: URL.
+func servesFiles(masquerade interface{}) bool {
+	switch m := masquerade.(type) {
+	case string:
+		scheme, _, _ := strings.Cut(m, ":")
+		return strings.EqualFold(scheme, "file")
+	case map[string]interface{}:
+		for key, value := range m {
+			if kind, ok := value.(string); ok && strings.EqualFold(key, "type") && strings.EqualFold(kind, "file") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // stripService removes the host options of one service, whatever its type.

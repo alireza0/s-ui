@@ -101,6 +101,8 @@ func TestStripImportedHostOptionsEverywhere(t *testing.T) {
 			return r.Options
 		case *model.Service:
 			return r.Options
+		case *model.DnsServer:
+			return r.Options
 		case *model.Setting:
 			return json.RawMessage(r.Value)
 		}
@@ -123,6 +125,24 @@ func TestStripImportedHostOptionsEverywhere(t *testing.T) {
 		{"tls of an inbound",
 			&model.Inbound{Type: "trojan", Tag: "in", Options: json.RawMessage(`{"listen_port":443,"tls":{"enabled":true,"certificate_provider":{"type":"acme","data_directory":"/etc/cron.d"}}}`)},
 			`{"listen_port":443,"tls":{"enabled":true,"certificate_provider":{"type":"acme"}}}`},
+		{"masquerade that serves a directory",
+			&model.Inbound{Type: "hysteria2", Tag: "hy2-file", Options: json.RawMessage(`{"listen_port":1,"masquerade":{"Type":"file","directory":"/etc"}}`)},
+			`{"listen_port":1}`},
+		{"masquerade that serves a directory, as a URL",
+			&model.Inbound{Type: "hysteria2", Tag: "hy2-url", Options: json.RawMessage(`{"listen_port":2,"Masquerade":"FILE:///etc"}`)},
+			`{"listen_port":2}`},
+		{"masquerade hidden behind a repeated key",
+			&model.Inbound{Type: "hysteria2", Tag: "hy2-twice", Options: json.RawMessage(`{"listen_port":3,"masquerade":"file:///etc","masquerade":null}`)},
+			`{"listen_port":3,"masquerade":null}`},
+		{"masquerade with a fixed answer left as it is",
+			&model.Inbound{Type: "hysteria2", Tag: "hy2-string", Options: json.RawMessage(`{"listen_port":4,"masquerade":{"type":"string","content":"file"}}`)},
+			`{"listen_port":4,"masquerade":{"type":"string","content":"file"}}`},
+		{"masquerade that proxies left as it is",
+			&model.Inbound{Type: "hysteria2", Tag: "hy2-proxy", Options: json.RawMessage(`{"listen_port":5,"masquerade":"https://example.com"}`)},
+			`{"listen_port":5,"masquerade":"https://example.com"}`},
+		{"path of a DoH server left as it is",
+			&model.DnsServer{Type: "https", Tag: "doh", Options: json.RawMessage(`{"server":"192.0.2.1","path":"/custom"}`)},
+			`{"server":"192.0.2.1","path":"/custom"}`},
 		{"ssm-api",
 			&model.Service{Type: "ssm-api", Tag: "ssm", Options: json.RawMessage(`{"listen_port":1,"Cache_Path":"/etc/passwd","tls":{"acme":{"data_directory":"/etc/cron.d"}}}`)},
 			`{"listen_port":1,"tls":{"acme":{}}}`},
