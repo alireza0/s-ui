@@ -40,13 +40,20 @@ func TestVmessReadsItsOwnLinks(t *testing.T) {
 // sing-box takes a number only, and refuses the whole config over a string.
 func TestVmessPort(t *testing.T) {
 	cases := map[string]interface{}{
-		`443`:     float64(443),
+		`443`:     443,
 		`"443"`:   443,
 		`" 443 "`: 443,
 		`""`:      nil,
 		`"https"`: nil,
 		`"0"`:     nil,
 		`"65536"`: nil,
+		`0`:       nil,
+		`-1`:      nil,
+		`65536`:   nil,
+		`1e300`:   nil,
+		`443.5`:   nil,
+		`true`:    nil,
+		`null`:    nil,
 	}
 	for port, want := range cases {
 		payload := base64.StdEncoding.EncodeToString(fmt.Appendf(nil, `{"v":"2","ps":"vm","add":"1.2.3.4","port":%s,"id":"b831381d-6324-4d53-ad4f-8cda48b30811","net":"tcp"}`, port))
