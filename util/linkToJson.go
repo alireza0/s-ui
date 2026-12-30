@@ -759,6 +759,11 @@ func getTls(security string, q *url.Values) map[string]interface{} {
 			"public_key": q.Get("pbk"),
 			"short_id":   q.Get("sid"),
 		}
+		// Reality needs uTLS: without it sing-box refuses the whole config.
+		// Xray takes a link without fp as chrome.
+		if tls_fp == "" {
+			tls_fp = "chrome"
+		}
 	}
 	if len(tls_sni) > 0 {
 		tls["server_name"] = tls_sni
