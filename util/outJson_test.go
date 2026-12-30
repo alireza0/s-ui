@@ -56,6 +56,40 @@ func TestFillOutJsonNaiveSetsQuic(t *testing.T) {
 	}
 }
 
+// The client has to speak what the inbound listens for: a udp one without a
+// congestion control used to be handed out as HTTPS, a tcp one with a leftover
+// congestion control as QUIC.
+func TestFillOutJsonNaiveFollowsNetwork(t *testing.T) {
+	for _, test := range []struct {
+		options    string
+		quic       interface{}
+		congestion interface{}
+	}{
+		{`{"network": "udp"}`, true, nil},
+		{`{"network": "udp", "quic_congestion_control": "cubic"}`, true, "cubic"},
+		{`{"network": "tcp"}`, nil, nil},
+		{`{"network": "tcp", "quic_congestion_control": "cubic"}`, nil, nil},
+		{`{}`, nil, nil},
+		{`{"quic_congestion_control": "cubic"}`, true, "cubic"},
+	} {
+		inbound := &model.Inbound{
+			Type: "naive", Tag: "naive-in",
+			Options: json.RawMessage(test.options), OutJson: json.RawMessage(`{}`),
+		}
+		if err := FillOutJson(inbound, "example.com"); err != nil {
+			t.Fatal(err)
+		}
+		var out map[string]interface{}
+		if err := json.Unmarshal(inbound.OutJson, &out); err != nil {
+			t.Fatal(err)
+		}
+		if out["quic"] != test.quic || out["quic_congestion_control"] != test.congestion {
+			t.Errorf("%s: quic = %v, quic_congestion_control = %v, want %v and %v", test.options,
+				out["quic"], out["quic_congestion_control"], test.quic, test.congestion)
+		}
+	}
+}
+
 // handshake_timeout is entered once on the server side, so out_json has to
 // carry it over to the client config the same way it does the TLS versions.
 // Client-only keys such as spoof stay untouched.

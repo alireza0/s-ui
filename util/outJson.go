@@ -170,6 +170,16 @@ func naiveOut(out *map[string]interface{}, inbound map[string]interface{}) {
 	delete(*out, "quic_congestion_control")
 	StripNaiveTls(*out)
 
+	// The network decides first: a udp inbound speaks nothing but QUIC and a tcp
+	// one never does. When it takes both, a congestion control opts for QUIC.
+	network, _ := inbound["network"].(string)
+	if network == "tcp" {
+		return
+	}
+	if network == "udp" {
+		(*out)["quic"] = true
+	}
+
 	if quic_congestion_control, ok := inbound["quic_congestion_control"].(string); ok && quic_congestion_control != "" {
 		(*out)["quic"] = true
 		switch quic_congestion_control {
@@ -181,7 +191,6 @@ func naiveOut(out *map[string]interface{}, inbound map[string]interface{}) {
 			(*out)["quic_congestion_control"] = quic_congestion_control
 		}
 	}
-
 }
 
 func shadowsocksOut(out *map[string]interface{}, inbound map[string]interface{}) {
