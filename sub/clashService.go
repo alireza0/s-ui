@@ -2,6 +2,7 @@ package sub
 
 import (
 	"encoding/json"
+	"math"
 	"regexp"
 	"strings"
 
@@ -283,6 +284,32 @@ func (s *ClashService) ConvertToClashMeta(outbounds *[]map[string]interface{}, b
 			}
 		case "anytls":
 			proxy["password"] = scalar(obMap["password"])
+		case "naive":
+			// Naive runs over TLS only; sing-box refuses it without as well.
+			tls, _ := obMap["tls"].(map[string]interface{})
+			if !asBool(tls["enabled"]) {
+				continue
+			}
+			// Mihomo's naive has no field for these either.
+			util.StripNaiveTls(obMap)
+			proxy["username"] = scalar(obMap["username"])
+			proxy["password"] = scalar(obMap["password"])
+			if asBool(obMap["quic"]) {
+				proxy["protocol"] = "quic"
+			}
+			// Either a bool or an object, sing-box takes both.
+			uot := asBool(obMap["udp_over_tcp"])
+			if options, ok := obMap["udp_over_tcp"].(map[string]interface{}); ok {
+				uot = asBool(options["enabled"])
+			}
+			if uot {
+				proxy["udp"] = true
+				proxy["udp-over-tcp"] = true
+			}
+			// Mihomo rejects the whole profile over a value out of range.
+			if n, ok := obMap["insecure_concurrency"].(float64); ok && n >= 1 && n <= math.MaxInt32 {
+				proxy["insecure-concurrency"] = int(n)
+			}
 		case "shadowsocks":
 			proxy["type"] = "ss"
 			proxy["cipher"] = scalar(obMap["method"])
@@ -361,7 +388,13 @@ func (s *ClashService) ConvertToClashMeta(outbounds *[]map[string]interface{}, b
 			if insecure, ok := tls["insecure"].(bool); ok && insecure {
 				proxy["skip-cert-verify"] = insecure
 			}
-			if fp := util.CertSha256Hex(util.CertPEMFromTLS(tls)); fp != "" {
+			if t == "naive" {
+				// It can neither skip verification nor check a fingerprint, so a
+				// self-signed certificate is handed over as the trusted root.
+				if ca := util.SelfSignedCertPEM(util.CertPEMFromTLS(tls)); ca != "" {
+					proxy["ca"] = ca
+				}
+			} else if fp := util.CertSha256Hex(util.CertPEMFromTLS(tls)); fp != "" {
 				proxy["fingerprint"] = fp
 			} else if pin, ok := tls["pinSHA256"].(string); ok && pin != "" {
 				// an external link's own pin, set by util.GetOutboundForClash

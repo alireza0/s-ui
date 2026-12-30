@@ -124,6 +124,25 @@ func CertIsSelfSigned(pemData string) bool {
 	return cert.CheckSignature(cert.SignatureAlgorithm, cert.RawTBSCertificate, cert.Signature) == nil
 }
 
+// maxSelfSignedCertSize is the largest certificate SelfSignedCertPEM parses.
+// See CertSha256Hex for what parsing an oversized one costs.
+const maxSelfSignedCertSize = 16 << 10
+
+// SelfSignedCertPEM returns the leaf certificate in pemData when it is
+// self-signed, or "". The certificate is encoded anew instead of handing back
+// pemData, which may be a file that holds the private key as well.
+func SelfSignedCertPEM(pemData string) string {
+	der := leafCertDER(pemData)
+	if len(der) == 0 || len(der) > maxSelfSignedCertSize {
+		return ""
+	}
+	certPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+	if !CertIsSelfSigned(certPEM) {
+		return ""
+	}
+	return certPEM
+}
+
 // CertPublicKeySha256 returns the base64-encoded SHA256 of the certificate's
 // SubjectPublicKeyInfo (sing-box `certificate_public_key_sha256` / link pinSHA256).
 func CertPublicKeySha256(pemData string) string {
