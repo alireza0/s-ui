@@ -338,6 +338,12 @@ func hy2(u *url.URL, i int) (*map[string]interface{}, string, error) {
 		security = "tls"
 	}
 
+	// The whole userinfo is the password: "user:pass" for a server with userpass auth
+	password := u.User.Username()
+	if pass, ok := u.User.Password(); ok {
+		password += ":" + pass
+	}
+
 	tag := u.Fragment
 	if i > 0 {
 		tag = fmt.Sprintf("%d.%s", i, u.Fragment)
@@ -347,7 +353,7 @@ func hy2(u *url.URL, i int) (*map[string]interface{}, string, error) {
 		"tag":         tag,
 		"server":      host,
 		"server_port": port,
-		"password":    u.User.Username(),
+		"password":    password,
 		"tls":         getTls(security, &query),
 	}
 	down, _ := strconv.Atoi(query.Get("downmbps"))
