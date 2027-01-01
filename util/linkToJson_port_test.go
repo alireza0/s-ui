@@ -2,6 +2,7 @@ package util
 
 import (
 	"encoding/base64"
+	"strings"
 	"testing"
 )
 
@@ -33,8 +34,6 @@ func TestLinkWithoutPort(t *testing.T) {
 		{"ipv4", "hysteria2://pass@192.0.2.1#node", "192.0.2.1", 443},
 		{"ipv6", "hysteria2://pass@[2001:db8::1]#node", "2001:db8::1", 443},
 		{"ipv6 with port", "hysteria2://pass@[2001:db8::1]:8443#node", "2001:db8::1", 8443},
-		// ambiguous, so its last group must not be taken for a port
-		{"ipv6 without brackets", "vless://uuid@2001:db8::1#node", "", 80},
 		{"with port", "hysteria2://pass@node.example:8443#node", "node.example", 8443},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -47,6 +46,46 @@ func TestLinkWithoutPort(t *testing.T) {
 			}
 			if port := (*out)["server_port"]; port != tc.port {
 				t.Errorf("server_port = %v, want %d", port, tc.port)
+			}
+		})
+	}
+}
+
+// sing-box refuses the whole config over a single empty server or a port
+// outside its range.
+func TestLinkWithInvalidAddress(t *testing.T) {
+	naive := func(address string) string {
+		return "http2://" + base64.StdEncoding.EncodeToString([]byte("user:pass@"+address)) + "#node"
+	}
+	legacySs := func(address string) string {
+		return "ss://" + base64.RawURLEncoding.EncodeToString([]byte("aes-128-gcm:pass@"+address)) + "#node"
+	}
+	for _, prefix := range []string{
+		"vless://uuid@", "trojan://pass@", "hysteria://", "hysteria2://pass@", "anytls://pass@",
+		"tuic://uuid:pass@", "ss://aes-128-gcm:pass@", "naive+https://user:pass@",
+	} {
+		scheme, _, _ := strings.Cut(prefix, ":")
+		t.Run(scheme, func(t *testing.T) {
+			for _, address := range []string{"node.example:0", "node.example:65536", "node.example:99999", "", ":443"} {
+				if out, _, err := GetOutbound(prefix+address+"/?auth=pass#node", 0); err == nil {
+					t.Errorf("%q was accepted: %v", address, *out)
+				}
+			}
+		})
+	}
+	for name, uri := range map[string]string{
+		"ss base64 port 0":                 legacySs("node.example:0"),
+		"ss base64 without host":           legacySs(":443"),
+		"naive http2 port 99999":           naive("node.example:99999"),
+		"naive http2 port not a number":    naive("node.example:https"),
+		"naive http2 without host":         naive(""),
+		"naive http2 unclosed bracket":     naive("[2001:db8::1"),
+		"ipv6 without brackets":            "vless://uuid@2001:db8::1#node",
+		"naive http2 ipv6 without bracket": naive("2001:db8::1"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if out, _, err := GetOutbound(uri, 0); err == nil {
+				t.Errorf("accepted: %v", *out)
 			}
 		})
 	}

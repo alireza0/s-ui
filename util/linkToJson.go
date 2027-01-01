@@ -217,27 +217,35 @@ func vmessPort(value interface{}) (int, error) {
 	return port, nil
 }
 
-// splitLinkHost splits the address of a link, whose port is optional.
-// net.SplitHostPort returns no host for an address without one.
-func splitLinkHost(address string) (string, string) {
-	host, port, err := net.SplitHostPort(address)
-	if err != nil {
-		host, port, _ = net.SplitHostPort(address + ":")
+// linkHostPort returns the server and port of a link's address, whose port is
+// optional. An empty server or a port outside 1-65535 makes the link invalid,
+// since either one makes sing-box refuse the whole config.
+func linkHostPort(address string, defaultPort int) (string, int, error) {
+	u := url.URL{Host: address}
+	host, port := u.Hostname(), defaultPort
+	// An IPv6 address without brackets is ambiguous: its end may be a port.
+	if host == "" || strings.Contains(host, ":") && !strings.HasPrefix(address, "["+host+"]") {
+		return "", 0, common.NewError("Invalid link host")
 	}
-	return host, port
+	if text := u.Port(); text != "" {
+		port, _ = strconv.Atoi(text)
+	}
+	if port < 1 || port > 65535 {
+		return "", 0, common.NewError("Invalid link port")
+	}
+	return host, port, nil
 }
 
 func vless(u *url.URL, i int) (*map[string]interface{}, string, error) {
 	query, _ := url.ParseQuery(u.RawQuery)
 	security := query.Get("security")
-	host, portStr := splitLinkHost(u.Host)
-	port := 80
-	if len(portStr) > 0 {
-		port, _ = strconv.Atoi(portStr)
-	} else {
-		if security == "tls" || security == "reality" {
-			port = 443
-		}
+	defaultPort := 80
+	if security == "tls" || security == "reality" {
+		defaultPort = 443
+	}
+	host, port, err := linkHostPort(u.Host, defaultPort)
+	if err != nil {
+		return nil, "", err
 	}
 	tp_type := query.Get("type")
 	tag := u.Fragment
@@ -264,14 +272,13 @@ func trojan(u *url.URL, i int) (*map[string]interface{}, string, error) {
 	if len(security) == 0 {
 		security = "tls"
 	}
-	host, portStr := splitLinkHost(u.Host)
-	port := 80
-	if len(portStr) > 0 {
-		port, _ = strconv.Atoi(portStr)
-	} else {
-		if security == "tls" || security == "reality" {
-			port = 443
-		}
+	defaultPort := 80
+	if security == "tls" || security == "reality" {
+		defaultPort = 443
+	}
+	host, port, err := linkHostPort(u.Host, defaultPort)
+	if err != nil {
+		return nil, "", err
 	}
 	tp_type := query.Get("type")
 	tag := u.Fragment
@@ -292,10 +299,9 @@ func trojan(u *url.URL, i int) (*map[string]interface{}, string, error) {
 
 func hy(u *url.URL, i int) (*map[string]interface{}, string, error) {
 	query, _ := url.ParseQuery(u.RawQuery)
-	host, portStr := splitLinkHost(u.Host)
-	port := 443
-	if len(portStr) > 0 {
-		port, _ = strconv.Atoi(portStr)
+	host, port, err := linkHostPort(u.Host, 443)
+	if err != nil {
+		return nil, "", err
 	}
 
 	security := query.Get("security")
@@ -337,10 +343,9 @@ func hy(u *url.URL, i int) (*map[string]interface{}, string, error) {
 
 func hy2(u *url.URL, i int) (*map[string]interface{}, string, error) {
 	query, _ := url.ParseQuery(u.RawQuery)
-	host, portStr := splitLinkHost(u.Host)
-	port := 443
-	if len(portStr) > 0 {
-		port, _ = strconv.Atoi(portStr)
+	host, port, err := linkHostPort(u.Host, 443)
+	if err != nil {
+		return nil, "", err
 	}
 
 	security := query.Get("security")
@@ -419,10 +424,9 @@ func hy2(u *url.URL, i int) (*map[string]interface{}, string, error) {
 
 func anytls(u *url.URL, i int) (*map[string]interface{}, string, error) {
 	query, _ := url.ParseQuery(u.RawQuery)
-	host, portStr := splitLinkHost(u.Host)
-	port := 443
-	if len(portStr) > 0 {
-		port, _ = strconv.Atoi(portStr)
+	host, port, err := linkHostPort(u.Host, 443)
+	if err != nil {
+		return nil, "", err
 	}
 
 	security := query.Get("security")
@@ -447,10 +451,9 @@ func anytls(u *url.URL, i int) (*map[string]interface{}, string, error) {
 
 func tuic(u *url.URL, i int) (*map[string]interface{}, string, error) {
 	query, _ := url.ParseQuery(u.RawQuery)
-	host, portStr := splitLinkHost(u.Host)
-	port := 443
-	if len(portStr) > 0 {
-		port, _ = strconv.Atoi(portStr)
+	host, port, err := linkHostPort(u.Host, 443)
+	if err != nil {
+		return nil, "", err
 	}
 
 	security := query.Get("security")
@@ -494,10 +497,9 @@ func ss(u *url.URL, i int) (*map[string]interface{}, string, error) {
 		u = &legacy
 	}
 	query, _ := url.ParseQuery(u.RawQuery)
-	host, portStr := splitLinkHost(u.Host)
-	port := 443
-	if len(portStr) > 0 {
-		port, _ = strconv.Atoi(portStr)
+	host, port, err := linkHostPort(u.Host, 443)
+	if err != nil {
+		return nil, "", err
 	}
 	method := u.User.Username()
 	password, ok := u.User.Password()
@@ -575,8 +577,7 @@ func splitMethod(userInfo string) (string, string) {
 }
 
 func parseNaiveLink(u *url.URL, i int) (*map[string]interface{}, string, error) {
-	var host, portStr, username, password string
-	var port int
+	var address, username, password string
 
 	switch u.Scheme {
 	case "http2":
@@ -594,28 +595,22 @@ func parseNaiveLink(u *url.URL, i int) (*map[string]interface{}, string, error) 
 			} else {
 				username = userInfo
 			}
-			host, portStr = splitLinkHost(hostPort)
-			if portStr != "" {
-				port, _ = strconv.Atoi(portStr)
-			} else {
-				port = 443
-			}
+			address = hostPort
 		} else {
 			return nil, "", common.NewError("Invalid naive link (http2)")
 		}
 	case "naive+https", "naive+quic":
-		host, portStr = splitLinkHost(u.Host)
-		if portStr != "" {
-			port, _ = strconv.Atoi(portStr)
-		} else {
-			port = 443
-		}
+		address = u.Host
 		if u.User != nil {
 			username = u.User.Username()
 			password, _ = u.User.Password()
 		}
 	default:
 		return nil, "", common.NewError("Unsupported naive scheme")
+	}
+	host, port, err := linkHostPort(address, 443)
+	if err != nil {
+		return nil, "", err
 	}
 
 	tag := u.Fragment
