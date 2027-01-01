@@ -290,7 +290,7 @@ func trojan(u *url.URL, i int) (*map[string]interface{}, string, error) {
 		"tag":         tag,
 		"server":      host,
 		"server_port": port,
-		"password":    u.User.Username(),
+		"password":    linkAuth(u),
 		"tls":         getTls(security, &query),
 		"transport":   getTransport(tp_type, &query),
 	}
@@ -362,7 +362,7 @@ func hy2(u *url.URL, i int) (*map[string]interface{}, string, error) {
 		"tag":         tag,
 		"server":      host,
 		"server_port": port,
-		"password":    u.User.Username(),
+		"password":    linkAuth(u),
 		"tls":         getTls(security, &query),
 	}
 	down, _ := strconv.Atoi(query.Get("downmbps"))
@@ -443,7 +443,7 @@ func anytls(u *url.URL, i int) (*map[string]interface{}, string, error) {
 		"tag":         tag,
 		"server":      host,
 		"server_port": port,
-		"password":    u.User.Username(),
+		"password":    linkAuth(u),
 		"tls":         getTls(security, &query),
 	}
 	return &anytls, tag, nil
@@ -569,6 +569,16 @@ func withoutPluginCert(pluginOpts string) string {
 		return key == "cert"
 	})
 	return strings.Join(options, ";")
+}
+
+// linkAuth returns the password of a link whose whole userinfo is the password,
+// colons included, such as "user:pass" for hysteria2 with userpass auth.
+func linkAuth(u *url.URL) string {
+	auth := u.User.Username()
+	if password, ok := u.User.Password(); ok {
+		auth += ":" + password
+	}
+	return auth
 }
 
 func splitMethod(userInfo string) (string, string) {
