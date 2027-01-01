@@ -599,6 +599,7 @@ ssl_cert_issue_main() {
     echo -e "${green}\t2.${plain} Revoke"
     echo -e "${green}\t3.${plain} Force Renew"
     echo -e "${green}\t4.${plain} Self-signed Certificate"
+    echo -e "${green}\t5.${plain} Show Existing Certificates"
     read -p "Choose an option: " choice
     case "$choice" in
         1) ssl_cert_issue ;;
@@ -615,8 +616,49 @@ ssl_cert_issue_main() {
         4)
             generate_self_signed_cert
             ;;
+        5) show_existing_certs ;;
         *) echo "Invalid choice" ;;
     esac
+}
+
+# Lists the certificates this script installed: the domains they cover, when
+# they expire and where the files are.
+show_existing_certs() {
+    if ! command -v openssl &>/dev/null; then
+        LOGE "openssl is required to read the certificates"
+        return 1
+    fi
+    local found=0 dir cert key
+    for dir in /root/cert/* /root/cert-CF/*; do
+        cert="${dir}/fullchain.pem"
+        key="${dir}/privkey.pem"
+        [ -f "$cert" ] || continue
+        found=1
+        print_cert_info "$cert" "$key"
+    done
+    if [ -f /etc/sing-box/self.crt ]; then
+        found=1
+        print_cert_info /etc/sing-box/self.crt /etc/sing-box/self.key
+    fi
+    if [ $found -eq 0 ]; then
+        LOGI "No certificates found"
+    fi
+}
+
+print_cert_info() {
+    local cert="$1" key="$2"
+    local names expiry
+    names=$(openssl x509 -in "$cert" -noout -ext subjectAltName 2>/dev/null \
+        | grep -o 'DNS:[^,]*' | sed 's/^DNS://' | paste -sd ',' - | sed 's/,/, /g')
+    if [ -z "$names" ]; then
+        names=$(openssl x509 -in "$cert" -noout -subject 2>/dev/null | sed -n 's/.*CN *= *//p')
+    fi
+    expiry=$(openssl x509 -in "$cert" -noout -enddate 2>/dev/null | cut -d= -f2)
+    echo ""
+    echo -e "${green}Domains:${plain} ${names:-unknown}"
+    echo -e "  Expires:   ${expiry:-unknown}"
+    echo -e "  Cert file: ${cert}"
+    echo -e "  Key file:  ${key}"
 }
 
 ssl_cert_issue() {
